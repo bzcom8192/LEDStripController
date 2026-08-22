@@ -35,6 +35,8 @@ class BleManager(private val context: Context) {
     var isServicesReady = false
         private set
 
+    var isScanning = false
+
     var onDeviceFound: ((BluetoothDevice) -> Unit)? = null
     var onConnectionStateChange: ((Boolean) -> Unit)? = null
     var onCharacteristicReceived: ((ByteArray) -> Unit)? = null
@@ -63,14 +65,17 @@ class BleManager(private val context: Context) {
 
     fun startScan() {
         bluetoothLeScanner?.startScan(scanCallback)
+        isScanning = true
     }
 
     fun stopScan() {
         bluetoothLeScanner?.stopScan(scanCallback)
+        isScanning = false
     }
 
     fun connect(device: BluetoothDevice) {
         gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        isScanning = false
     }
 
     fun disconnect() {
@@ -80,6 +85,7 @@ class BleManager(private val context: Context) {
         isConnected = false
         isServicesReady = false  // 🔥 เพิ่มบรรทัดนี้
         rxBuffer.reset()
+        isScanning = false
     }
 
     private fun calculateCRC16(data: ByteArray): Int {
@@ -128,10 +134,32 @@ class BleManager(private val context: Context) {
         sendBytes(char, buildFrame(0x06, address, value))
     }
 
+    /**
+     * ส่งคำสั่ง WRITE_BIT_MASK (Func 0x33) - สำหรับเขียนค่าบิตเฉพาะตำแหน่ง
+     * เฟรม: ID(1) + FUNC(1) + ADDR(2) + BIT_POS(1) + BIT_VAL(1) + CRC(2) = 8 ไบต์
+     */
     fun sendWriteBitMask(address: Int, bitPos: Int, bitVal: Int) {
         val char = writeCharacteristic ?: return
         if (!isConnected) return
-        sendBytes(char, buildFrame(0x33, address, bitPos, bitVal))
+
+        // สร้างเฟรมแบบ 8-bit สำหรับ bitPos และ bitVal
+        val frame = ByteArray(8)
+        frame[0] = DEVICE_ID.toByte()
+        frame[1] = 0x33.toByte() // WRITE_BIT_MASK
+        frame[2] = (address shr 8 and 0xFF).toByte()
+        frame[3] = (address and 0xFF).toByte()
+        frame[4] = bitPos.toByte() // 8-bit
+        frame[5] = bitVal.toByte() // 8-bit
+
+        val crc = calculateCRC16(frame)
+        val fullFrame = ByteArray(frame.size + 3)
+        fullFrame[0] = (frame.size + 2).toByte()
+        System.arraycopy(frame, 0, fullFrame, 1, frame.size)
+        fullFrame[frame.size + 1] = (crc shr 8 and 0xFF).toByte()
+        fullFrame[frame.size + 2] = (crc and 0xFF).toByte()
+
+//        Log.d(TAG, "Sending WRITE_BIT_MASK: addr=$address, bit=$bitPos, val=$bitVal")
+        sendBytes(char, fullFrame)
     }
 
     fun sendReadInputReg(startAddr: Int, quantity: Int) {

@@ -7,6 +7,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.icu.util.TimeUnit
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -16,6 +17,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.ColorLong
 import androidx.compose.animation.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
@@ -36,7 +38,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Canvas
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.graphics.fromColorLong
 import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.time.DurationUnit
+import kotlin.time.toDuration
 
 // รายชื่อโหมด (แปลเป็นภาษาไทย)
 val MODE_NAMES = listOf(
@@ -77,8 +83,8 @@ fun MainScreen(bleManager: BleManager) {
     var foundDevice by remember { mutableStateOf<BluetoothDevice?>(null) }
 
     var selectedModeIndex by remember { mutableIntStateOf(0) }
-    var brightness by remember { mutableFloatStateOf(128f) }
-    var speed by remember { mutableFloatStateOf(30f) }
+    var brightness by remember { mutableFloatStateOf(0f) }
+    var speed by remember { mutableFloatStateOf(0f) }
     var isAudioEnabled by remember { mutableStateOf(false) }
     var audioGain by remember { mutableFloatStateOf(100f) }
     var noiseFloor by remember { mutableFloatStateOf(50f) }
@@ -160,7 +166,7 @@ fun MainScreen(bleManager: BleManager) {
             // 🔥 รอให้ Services พร้อมก่อน (สูงสุด 3 วินาที)
             var waitCount = 0
             while (!bleManager.isServicesReady && waitCount < 30) {
-                delay(100)
+                delay(100.toDuration(DurationUnit.MILLISECONDS))
                 waitCount++
             }
 
@@ -169,18 +175,18 @@ fun MainScreen(bleManager: BleManager) {
                 bleManager.sendReadHoldReg(0, 16)
 
                 // 2. รอ 150ms ให้ Android BLE stack ส่งข้อมูลเสร็จ
-                delay(150)
+                delay(150.toDuration(DurationUnit.MILLISECONDS))
 
                 // 3. ดึงค่า Realtime ครั้งแรก
-                bleManager.sendReadInputReg(0, 8)
+                bleManager.sendReadInputReg(0, 6)
 
                 // 4. วนลูปอ่านค่า Realtime ทุก 1 วินาที
                 while (isConnected) {
-                    delay(1000)
-                    bleManager.sendReadInputReg(0, 8)
+                    delay(250.toDuration(DurationUnit.MILLISECONDS))
+                    bleManager.sendReadInputReg(0, 6)
                 }
             } else {
-                android.util.Log.e("MainActivity", " Services not ready after 3 seconds!")
+                Log.e("MainActivity", " Services not ready after 3 seconds!")
             }
         }
     }
@@ -261,13 +267,24 @@ fun MainScreen(bleManager: BleManager) {
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = !isConnecting
+                        enabled = !isConnecting,
+                        colors = ButtonColors(
+                            when {
+                                isConnected -> MaterialTheme.colorScheme.error
+                                foundDevice != null -> Color(0xFF8aff99)
+                                else -> MaterialTheme.colorScheme.primary
+                            },
+                            Color.Unspecified,
+                            Color.Unspecified,
+                            Color.Unspecified
+                        )
                     ) {
                         Text(
                             when {
                                 isConnected -> "ตัดการเชื่อมต่อ"
                                 isConnecting -> "กำลังเชื่อมต่อ..."
                                 foundDevice != null -> "เชื่อมต่อ"
+                                bleManager.isScanning -> "กำลังสแกน..."
                                 else -> "สแกน"
                             }
                         )
@@ -302,7 +319,10 @@ fun MainScreen(bleManager: BleManager) {
                             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .menuAnchor(type = ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled = true)
+                                .menuAnchor(
+                                    type = ExposedDropdownMenuAnchorType.PrimaryNotEditable,
+                                    enabled = true
+                                )
                         )
                         ExposedDropdownMenu(
                             expanded = expanded,
@@ -338,7 +358,7 @@ fun MainScreen(bleManager: BleManager) {
             // ===== ส่วนที่ 3: ความสว่าง =====
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text("ความสว่าง: ${brightness.toInt()}", style = MaterialTheme.typography.titleMedium)
+                    Text("ความสว่าง: ${(brightness.toInt() / 255f * 100f).toInt()}%", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.height(8.dp))
 
                     Slider(
@@ -434,6 +454,7 @@ fun MainScreen(bleManager: BleManager) {
                             modifier = Modifier.weight(1f),
                             colors = SliderDefaults.colors(thumbColor = Color.Red, activeTrackColor = Color.Red)
                         )
+                        Spacer(modifier = Modifier.width(2.dp))
                         Text("${colorR.toInt()}", modifier = Modifier.width(40.dp))
                     }
 
@@ -448,6 +469,7 @@ fun MainScreen(bleManager: BleManager) {
                             modifier = Modifier.weight(1f),
                             colors = SliderDefaults.colors(thumbColor = Color.Green, activeTrackColor = Color.Green)
                         )
+                        Spacer(modifier = Modifier.width(2.dp))
                         Text("${colorG.toInt()}", modifier = Modifier.width(40.dp))
                     }
 
@@ -462,6 +484,7 @@ fun MainScreen(bleManager: BleManager) {
                             modifier = Modifier.weight(1f),
                             colors = SliderDefaults.colors(thumbColor = Color.Blue, activeTrackColor = Color.Blue)
                         )
+                        Spacer(modifier = Modifier.width(2.dp))
                         Text("${colorB.toInt()}", modifier = Modifier.width(40.dp))
                     }
 
@@ -481,17 +504,17 @@ fun MainScreen(bleManager: BleManager) {
                                     when (selectedModeIndex) {
                                         11 -> { // Static 1
                                             bleManager.sendWriteSingleReg(1, 11)
-                                            delay(50) // รอ 50 มิลลิวินาที
+                                            delay(50.toDuration(DurationUnit.MILLISECONDS)) // รอ 50 มิลลิวินาที
                                             bleManager.sendWriteSingleReg(4, colorHigh)
-                                            delay(50)
+                                            delay(50.toDuration(DurationUnit.MILLISECONDS))
                                             bleManager.sendWriteSingleReg(5, colorLow)
                                             Toast.makeText(context, "ตั้งค่าโหมดและสี Static 1 แล้ว!", Toast.LENGTH_SHORT).show()
                                         }
                                         12 -> { // Static 2
                                             bleManager.sendWriteSingleReg(1, 12)
-                                            delay(50)
+                                            delay(50.toDuration(DurationUnit.MILLISECONDS))
                                             bleManager.sendWriteSingleReg(7, colorHigh)
-                                            delay(50)
+                                            delay(50.toDuration(DurationUnit.MILLISECONDS))
                                             bleManager.sendWriteSingleReg(8, colorLow)
                                             Toast.makeText(context, "ตั้งค่าโหมดและสี Static 2 แล้ว!", Toast.LENGTH_SHORT).show()
                                         }
@@ -564,7 +587,7 @@ fun MainScreen(bleManager: BleManager) {
                     Spacer(modifier = Modifier.height(12.dp))
 
                     // VU Meter
-                    Text("ระดับเสียง (ADC): $audioLevel", style = MaterialTheme.typography.bodySmall)
+                    Text("ระดับเสียง (ADC): ${(audioLevel.toFloat() / 4095f * 100f).toUInt()}%", style = MaterialTheme.typography.bodySmall)
                     Spacer(modifier = Modifier.height(4.dp))
                     VuMeter(level = audioLevel)
 
@@ -582,7 +605,7 @@ fun MainScreen(bleManager: BleManager) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("เวลาทำงาน", style = MaterialTheme.typography.bodySmall)
                             Text(
-                                "${uptime / 3600}h ${(uptime % 3600) / 60}m",
+                                "${"%02d".format(Locale.US, uptime / 3600)}:${"%02d".format(Locale.US, (uptime % 3600) / 60)}:${"%02d".format(Locale.US, (uptime % 3600) % 60)}",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -662,8 +685,10 @@ private fun startScanning(
 @Composable
 fun VuMeter(level: Int, maxLevel: Int = 4095) {
     val ratio = (level.toFloat() / maxLevel).coerceIn(0f, 1f)
-    Canvas(modifier = Modifier.fillMaxWidth().height(40.dp)) {
-        val segments = 20
+    Canvas(modifier = Modifier
+        .fillMaxWidth()
+        .height(40.dp)) {
+        val segments = 32
         val barWidth = size.width / segments
         val gap = 2.dp.toPx()
         val actualBarWidth = barWidth - gap
@@ -673,8 +698,8 @@ fun VuMeter(level: Int, maxLevel: Int = 4095) {
             val isActive = ratio >= threshold
 
             val color = when {
-                i < 10 -> Color(0xFF4CAF50) // เขียว
-                i < 15 -> Color(0xFFFFEB3B) // เหลือง
+                i < 18 -> Color(0xFF4CAF50) // เขียว
+                i < 26 -> Color(0xFFFFEB3B) // เหลือง
                 else -> Color(0xFFF44336)   // แดง
             }
 
