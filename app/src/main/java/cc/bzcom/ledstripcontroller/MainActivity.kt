@@ -7,7 +7,6 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.icu.util.TimeUnit
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -17,16 +16,27 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.ColorLong
-import androidx.compose.animation.*
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Analytics
+import androidx.compose.material.icons.filled.ColorLens
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -34,22 +44,27 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import cc.bzcom.ledstripcontroller.ui.theme.LEDStripControllerTheme
 import kotlinx.coroutines.delay
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Canvas
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.ui.graphics.fromColorLong
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.time.DurationUnit
 import kotlin.time.toDuration
 
-// รายชื่อโหมด (แปลเป็นภาษาไทย)
 val MODE_NAMES = listOf(
-    "รุ้งวน (Rainbow)", "ดาวหาง (Comet)", "คลื่น (Waves)", "ปัดสี (Color Wipe)",
-    "กวาดเร็ว (Fast Sweep)", "ดาวหางคู่ (Dual Comet)", "ฝนดาวตก (Meteor)",
-    "พัลส์ (Pulse)", "เรดาร์ (Radar)", "สเปกตรัม (Spectrum)",
-    "ผสมคลื่น (Mix Waves)", "สีคงที่ 1 (Static 1)", "สีคงที่ 2 (Static 2)"
+    "รุ้งวน (Rainbow)",
+    "ดาวหาง (Comet)",
+    "คลื่น (Waves)",
+    "ปัดสี (Color Wipe)",
+    "กวาดเร็ว (Fast Sweep)",
+    "ดาวหางคู่ (Dual Comet)",
+    "ฝนดาวตก (Meteor)",
+    "พัลส์ (Pulse)",
+    "เรดาร์ (Radar)",
+    "สเปกตรัม (Spectrum)",
+    "ผสมคลื่น (Mix Waves)",
+    "สีคงที่ 1 (Static 1)",
+    "สีคงที่ 2 (Static 2)",
+    "กำหนดสีเอง (Custom)"
 )
 
 class MainActivity : ComponentActivity() {
@@ -75,10 +90,11 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun MainScreen(bleManager: BleManager) {
     val context = LocalContext.current
+    var selectedTab by remember { mutableIntStateOf(0) }
 
-    // --- UI State ---
     var isConnected by remember { mutableStateOf(false) }
     var isConnecting by remember { mutableStateOf(false) }
+    var isScanning by remember { mutableStateOf(false) }
     var deviceName by remember { mutableStateOf("กดสแกนเพื่อค้นหาอุปกรณ์") }
     var foundDevice by remember { mutableStateOf<BluetoothDevice?>(null) }
 
@@ -86,107 +102,131 @@ fun MainScreen(bleManager: BleManager) {
     var brightness by remember { mutableFloatStateOf(0f) }
     var speed by remember { mutableFloatStateOf(0f) }
     var isAudioEnabled by remember { mutableStateOf(false) }
-    var audioGain by remember { mutableFloatStateOf(100f) }
-    var noiseFloor by remember { mutableFloatStateOf(50f) }
+    var audioGain by remember { mutableFloatStateOf(0f) }
+    var noiseFloor by remember { mutableFloatStateOf(0f) }
 
-    var colorR by remember { mutableFloatStateOf(255f) }
-    var colorG by remember { mutableFloatStateOf(255f) }
-    var colorB by remember { mutableFloatStateOf(255f) }
+    var colorR by remember { mutableFloatStateOf(0f) }
+    var colorG by remember { mutableFloatStateOf(0f) }
+    var colorB by remember { mutableFloatStateOf(0f) }
 
     var responseText by remember { mutableStateOf("ตอบสนอง: -") }
     var activeMode by remember { mutableIntStateOf(0) }
     var audioLevel by remember { mutableIntStateOf(0) }
-    var uptime by remember { mutableLongStateOf(0)}
+    var uptime by remember { mutableLongStateOf(0) }
 
-    // --- Permission Launcher ---
+    val pixelColors = remember { mutableStateListOf<Color>().apply { repeat(120) { add(Color.Black) } } }
+    var selectedPixelIndex by remember { mutableIntStateOf(-1) }
+    var isEraserActive by remember { mutableStateOf(false) }
+
+    var audioBrightMin by remember { mutableFloatStateOf(10f) } // ค่าเริ่มต้น 10%
+    var audioBrightMax by remember { mutableFloatStateOf(100f) } // ค่าเริ่มต้น 100%
+
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions: Map<String, Boolean> ->
-        val allGranted = permissions.all { (_, value) -> value }
-        if (allGranted) {
+        if (permissions.all { it.value }) {
             startScanning(bleManager, context) { name -> deviceName = name }
         } else {
             Toast.makeText(context, "จำเป็นต้องได้รับอนุญาต Bluetooth", Toast.LENGTH_SHORT).show()
         }
     }
 
-    // --- BLE Callbacks ---
     LaunchedEffect(bleManager) {
-        bleManager.onDeviceFound = { device: BluetoothDevice ->
+        bleManager.onDeviceFound = { device ->
             foundDevice = device
             deviceName = "พบ: ${device.name}\nแตะปุ่มเชื่อมต่อ"
+            isScanning = false // หยุดสถานะสแกนเมื่อเจอแล้ว
         }
         bleManager.onConnectionStateChange = { connected ->
             isConnected = connected
             isConnecting = false
+            isScanning = false
             deviceName = if (connected) "เชื่อมต่อแล้ว: LED-Strip-01" else "ยกเลิกการเชื่อมต่อ"
+
+            // 🔥 ถ้าหลุด ให้รีเซ็ตค่าต่างๆ ใน UI เพื่อป้องกันค่าเก่าค้าง
+            if (!connected) {
+                activeMode = 0
+                audioLevel = 0
+            }
         }
         bleManager.onCharacteristicReceived = { data ->
             responseText = "ตอบสนอง: ${data.joinToString(" ") { "%02X".format(it) }}"
         }
-
-        // 🔥 รับค่า Input Register (Realtime)
         bleManager.onInputRegisterReceived = { registers ->
             if (registers.size >= 6) {
-                audioLevel = registers[4] // u16_audioLevelRaw
-                // 🔥 แก้ไขตรงนี้: Low อยู่ index 1, High อยู่ index 2 (ต้องใช้ toLong() เพื่อป้องกัน Overflow)
+                audioLevel = registers[4]
                 uptime = (registers[2].toLong() shl 16) or registers[1].toLong()
-                activeMode = registers[0] // u16_activeMode
+                activeMode = registers[0]
             }
         }
-
         // 🔥 รับค่า Holding Register (Config) ตอนเชื่อมต่อ
-        bleManager.onHoldingRegisterReceived = { registers ->
-            if (registers.size >= 16) {
-                // อัปเดต UI ให้ตรงกับค่าใน ESP32
+        bleManager.onHoldingRegisterReceived = { startAddr, registers ->
+            if (startAddr == 0 && registers.size >= 16) {
+                // 1. อัปเดตค่าพื้นฐาน (Register 0-15)
                 selectedModeIndex = registers[1].coerceIn(0, MODE_NAMES.size - 1)
                 speed = registers[2].toFloat()
                 brightness = registers[6].toFloat()
                 audioGain = registers[10].toFloat()
                 noiseFloor = registers[11].toFloat()
+                audioBrightMin = registers[16].toFloat() // 🔥 อ่าน Min Brightness %
+                audioBrightMax = registers[17].toFloat() // 🔥 อ่าน Max Brightness %
                 isAudioEnabled = (registers[0] and 0x02) != 0
 
-                if (selectedModeIndex == 12) { // Static 2
+                if (selectedModeIndex == 12) {
                     colorR = (registers[7] and 0xFF).toFloat()
                     colorG = ((registers[8] shr 8) and 0xFF).toFloat()
                     colorB = (registers[8] and 0xFF).toFloat()
-                } else { // Static 1 หรือโหมดอื่น
+                } else if (selectedModeIndex != 13) { // ไม่ทับสีถ้าเป็นโหมด Custom
                     colorR = (registers[4] and 0xFF).toFloat()
                     colorG = ((registers[5] shr 8) and 0xFF).toFloat()
                     colorB = (registers[5] and 0xFF).toFloat()
                 }
-
-//                android.util.Log.d("MainActivity", "✅ Holding Regs Updated successfully!")
+            } else if (startAddr >= 32) {
+                // 2. อัปเดตค่า Custom Pixel (Register 32+)
+                val pixelIndex = (startAddr - 32) / 2
+                for (i in registers.indices step 2) {
+                    val targetIndex = pixelIndex + (i / 2)
+                    if (targetIndex < pixelColors.size) {
+                        val r = (registers[i] and 0xFF).toFloat()
+                        val g = ((registers[i + 1] shr 8) and 0xFF).toFloat()
+                        val b = (registers[i + 1] and 0xFF).toFloat()
+                        pixelColors[targetIndex] = Color(r / 255f, g / 255f, b / 255f)
+                    }
+                }
             }
         }
     }
-    // Timer สำหรับอ่านค่า Input Register ทุก 1 วินาที
+
     LaunchedEffect(isConnected) {
         if (isConnected) {
-            // 🔥 รอให้ Services พร้อมก่อน (สูงสุด 3 วินาที)
             var waitCount = 0
             while (!bleManager.isServicesReady && waitCount < 30) {
                 delay(100.toDuration(DurationUnit.MILLISECONDS))
                 waitCount++
             }
-
             if (bleManager.isServicesReady) {
-                // 1. ดึง Config ทั้งหมด (Holding Reg 0-15)
-                bleManager.sendReadHoldReg(0, 16)
-
-                // 2. รอ 150ms ให้ Android BLE stack ส่งข้อมูลเสร็จ
+                bleManager.queueReadHoldReg(0, 18)
                 delay(150.toDuration(DurationUnit.MILLISECONDS))
-
-                // 3. ดึงค่า Realtime ครั้งแรก
-                bleManager.sendReadInputReg(0, 6)
-
-                // 4. วนลูปอ่านค่า Realtime ทุก 1 วินาที
+                bleManager.queueReadInputReg(0, 6)
                 while (isConnected) {
                     delay(250.toDuration(DurationUnit.MILLISECONDS))
-                    bleManager.sendReadInputReg(0, 6)
+                    bleManager.queueReadInputReg(0, 6)
                 }
-            } else {
-                Log.e("MainActivity", " Services not ready after 3 seconds!")
+            }
+        }
+    }
+
+    // 🔥 อ่านค่า Custom Pixel จาก ESP32 เมื่อโหมดเป็น Custom (13) และเชื่อมต่ออยู่
+    LaunchedEffect(selectedModeIndex, isConnected) {
+        if (isConnected && selectedModeIndex == 13) {
+            val totalPixels = 120
+            val chunkPixels = 20
+
+            for (i in 0 until totalPixels step chunkPixels) {
+                val qty = minOf(chunkPixels, totalPixels - i)
+                val startAddr = 32 + i * 2
+                bleManager.queueReadHoldReg(startAddr, qty * 2) // ใช้ queue
+                delay(150.toDuration(DurationUnit.MILLISECONDS))
             }
         }
     }
@@ -194,446 +234,449 @@ fun MainScreen(bleManager: BleManager) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("ตัวควบคุมไฟ LED") },
+                title = { Text("LED Strip Controller") },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
                     titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer
                 )
             )
+        },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    icon = { Icon(Icons.Default.Settings, contentDescription = "ควบคุม") },
+                    label = { Text("ควบคุม") },
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 }
+                )
+                NavigationBarItem(
+                    icon = { Icon(Icons.Default.ColorLens, contentDescription = "สี") },
+                    label = { Text("สี") },
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 }
+                )
+                NavigationBarItem(
+                    icon = { Icon(Icons.Default.Analytics, contentDescription = "สถานะ") },
+                    label = { Text("สถานะ") },
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 }
+                )
+            }
         }
     ) { paddingValues ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(paddingValues)
-                .padding(16.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-
-            // ===== ส่วนที่ 1: การเชื่อมต่อ + Animation =====
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("การเชื่อมต่อ", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    // Animation ตอนเชื่อมต่อ (แก้ไขแล้ว: ลบตัวแปร rotation ที่ไม่ได้ใช้)
-                    AnimatedVisibility(
-                        visible = isConnecting,
-                        enter = fadeIn() + expandVertically(),
-                        exit = fadeOut() + shrinkVertically()
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(32.dp),
-                                strokeWidth = 3.dp
-                            )
-                            Spacer(modifier = Modifier.width(16.dp))
-                            Text(
-                                "กำลังเชื่อมต่อ...",
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    Button(
-                        onClick = {
-                            if (isConnected) {
-                                // 🔥 รีเซ็ต isConnecting ทันทีเพื่อให้ปุ่มกลับมาใช้งานได้ในกรณี disconnect ล่าช้า
-                                isConnecting = false
-                                bleManager.disconnect()
-                                isConnected = false
-                            } else if (foundDevice != null) {
-                                isConnecting = true
-                                deviceName = "กำลังเชื่อมต่อ..."
-                                bleManager.connect(foundDevice!!)
-                            } else {
-                                checkPermissionsAndRequest(
-                                    context = context,
-                                    permissionLauncher = permissionLauncher,
-                                    onGranted = {
-                                        startScanning(bleManager, context) { name ->
-                                            deviceName = name
-                                        }
-                                    }
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = !isConnecting,
-                        colors = ButtonColors(
-                            when {
-                                isConnected -> MaterialTheme.colorScheme.error
-                                foundDevice != null -> Color(0xFF8aff99)
-                                else -> MaterialTheme.colorScheme.primary
-                            },
-                            Color.Unspecified,
-                            Color.Unspecified,
-                            Color.Unspecified
-                        )
-                    ) {
-                        Text(
-                            when {
-                                isConnected -> "ตัดการเชื่อมต่อ"
-                                isConnecting -> "กำลังเชื่อมต่อ..."
-                                foundDevice != null -> "เชื่อมต่อ"
-                                bleManager.isScanning -> "กำลังสแกน..."
-                                else -> "สแกน"
-                            }
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(deviceName, style = MaterialTheme.typography.bodySmall)
-                    Text(
-                        if (isConnected) "สถานะ: เชื่อมต่อแล้ว" else "สถานะ: ยังไม่เชื่อมต่อ",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                }
+        Column(modifier = Modifier
+            .fillMaxSize()
+            .padding(paddingValues)) {
+            when (selectedTab) {
+                0 -> ControlTabContent(
+                    bleManager, context,
+                    isConnected, { isConnected = it },
+                    isConnecting, { isConnecting = it },
+                    isScanning, { isScanning = it },
+                    foundDevice,
+                    deviceName, { deviceName = it },
+                    selectedModeIndex, { selectedModeIndex = it },
+                    brightness, { brightness = it },
+                    speed, { speed = it },
+                    isAudioEnabled, { isAudioEnabled = it },
+                    audioGain, { audioGain = it },
+                    noiseFloor, { noiseFloor = it },
+                    audioBrightMin, { audioBrightMin = it },
+                    audioBrightMax, { audioBrightMax = it },
+                    permissionLauncher
+                )
+                1 -> ColorTabContent(
+                    bleManager, context, isConnected, selectedModeIndex,
+                    colorR, colorG, colorB,
+                    { colorR = it }, { colorG = it }, { colorB = it },
+                    pixelColors, selectedPixelIndex, isEraserActive,
+                    { selectedPixelIndex = it }, { isEraserActive = !isEraserActive }
+                )
+                2 -> StatusTabContent(audioLevel, uptime, activeMode, responseText)
             }
-
-            // ===== ส่วนที่ 2: โหมดแอนิเมชัน =====
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("โหมดแอนิเมชัน", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    var expanded by remember { mutableStateOf(false) }
-
-                    ExposedDropdownMenuBox(
-                        expanded = expanded,
-                        onExpandedChange = { expanded = !expanded }
-                    ) {
-                        OutlinedTextField(
-                            value = MODE_NAMES[selectedModeIndex],
-                            onValueChange = {},
-                            readOnly = true,
-                            label = { Text("เลือกโหมด") },
-                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .menuAnchor(
-                                    type = ExposedDropdownMenuAnchorType.PrimaryNotEditable,
-                                    enabled = true
-                                )
-                        )
-                        ExposedDropdownMenu(
-                            expanded = expanded,
-                            onDismissRequest = { expanded = false }
-                        ) {
-                            MODE_NAMES.forEachIndexed { index, mode ->
-                                DropdownMenuItem(
-                                    text = { Text(mode) },
-                                    onClick = {
-                                        selectedModeIndex = index
-                                        expanded = false
-                                    }
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = {
-                            if (isConnected) {
-                                bleManager.sendWriteSingleReg(1, selectedModeIndex)
-                                Toast.makeText(context, "เปลี่ยนโหมด: ${MODE_NAMES[selectedModeIndex]}", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("ใช้โหมด")
-                    }
-                }
-            }
-
-            // ===== ส่วนที่ 3: ความสว่าง =====
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("ความสว่าง: ${(brightness.toInt() / 255f * 100f).toInt()}%", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    Slider(
-                        value = brightness,
-                        onValueChange = { brightness = it },
-                        valueRange = 0f..255f,
-                        steps = 254,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = {
-                            if (isConnected) {
-                                bleManager.sendWriteSingleReg(6, brightness.toInt())
-                                Toast.makeText(context, "ตั้งค่าความสว่าง: ${brightness.toInt()}", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("ตั้งค่าความสว่าง")
-                    }
-                }
-            }
-
-            // ===== ส่วนที่ 4: ความเร็ว =====
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("ความเร็ว (เฟรม): ${speed.toInt()} ms", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text("ค่าน้อย = เร็วขึ้น", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    Slider(
-                        value = speed,
-                        onValueChange = { speed = it },
-                        valueRange = 5f..200f,
-                        steps = 195,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = {
-                            if (isConnected) {
-                                bleManager.sendWriteSingleReg(2, speed.toInt())
-                                Toast.makeText(context, "ตั้งค่าความเร็ว: ${speed.toInt()}ms", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("ตั้งค่าความเร็ว")
-                    }
-                }
-            }
-
-            // ===== ส่วนที่ 5: สีคงที่ (RGB) =====
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("สีคงที่ (RGB)", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    // กล่องแสดงตัวอย่างสี
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(60.dp)
-                            .padding(8.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Surface(
-                            modifier = Modifier.fillMaxSize(),
-                            color = Color(colorR / 255f, colorG / 255f, colorB / 255f),
-                            shape = MaterialTheme.shapes.medium
-                        ) {}
-                        Text(
-                            "R:${colorR.toInt()} G:${colorG.toInt()} B:${colorB.toInt()}",
-                            color = if ((colorR + colorG + colorB) > 382) Color.Black else Color.White,
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    // แถบเลื่อนสีแดง
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("R", modifier = Modifier.width(24.dp), color = Color.Red)
-                        Slider(
-                            value = colorR,
-                            onValueChange = { colorR = it },
-                            valueRange = 0f..255f,
-                            steps = 254,
-                            modifier = Modifier.weight(1f),
-                            colors = SliderDefaults.colors(thumbColor = Color.Red, activeTrackColor = Color.Red)
-                        )
-                        Spacer(modifier = Modifier.width(2.dp))
-                        Text("${colorR.toInt()}", modifier = Modifier.width(40.dp))
-                    }
-
-                    // แถบเลื่อนสีเขียว
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("G", modifier = Modifier.width(24.dp), color = Color.Green)
-                        Slider(
-                            value = colorG,
-                            onValueChange = { colorG = it },
-                            valueRange = 0f..255f,
-                            steps = 254,
-                            modifier = Modifier.weight(1f),
-                            colors = SliderDefaults.colors(thumbColor = Color.Green, activeTrackColor = Color.Green)
-                        )
-                        Spacer(modifier = Modifier.width(2.dp))
-                        Text("${colorG.toInt()}", modifier = Modifier.width(40.dp))
-                    }
-
-                    // แถบเลื่อนสีน้ำเงิน
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("B", modifier = Modifier.width(24.dp), color = Color.Blue)
-                        Slider(
-                            value = colorB,
-                            onValueChange = { colorB = it },
-                            valueRange = 0f..255f,
-                            steps = 254,
-                            modifier = Modifier.weight(1f),
-                            colors = SliderDefaults.colors(thumbColor = Color.Blue, activeTrackColor = Color.Blue)
-                        )
-                        Spacer(modifier = Modifier.width(2.dp))
-                        Text("${colorB.toInt()}", modifier = Modifier.width(40.dp))
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    // ปุ่มใช้สี (Logic อัปเดตแล้ว)
-                    val scope = rememberCoroutineScope()
-
-                    Button(
-                        onClick = {
-                            if (isConnected) {
-                                val colorHigh = colorR.toInt()
-                                val colorLow = (colorG.toInt() shl 8) or colorB.toInt()
-
-                                // ใช้ scope.launch เพื่อเรียก suspend function (delay)
-                                scope.launch {
-                                    when (selectedModeIndex) {
-                                        11 -> { // Static 1
-                                            bleManager.sendWriteSingleReg(1, 11)
-                                            delay(50.toDuration(DurationUnit.MILLISECONDS)) // รอ 50 มิลลิวินาที
-                                            bleManager.sendWriteSingleReg(4, colorHigh)
-                                            delay(50.toDuration(DurationUnit.MILLISECONDS))
-                                            bleManager.sendWriteSingleReg(5, colorLow)
-                                            Toast.makeText(context, "ตั้งค่าโหมดและสี Static 1 แล้ว!", Toast.LENGTH_SHORT).show()
-                                        }
-                                        12 -> { // Static 2
-                                            bleManager.sendWriteSingleReg(1, 12)
-                                            delay(50.toDuration(DurationUnit.MILLISECONDS))
-                                            bleManager.sendWriteSingleReg(7, colorHigh)
-                                            delay(50.toDuration(DurationUnit.MILLISECONDS))
-                                            bleManager.sendWriteSingleReg(8, colorLow)
-                                            Toast.makeText(context, "ตั้งค่าโหมดและสี Static 2 แล้ว!", Toast.LENGTH_SHORT).show()
-                                        }
-                                        else -> {
-                                            Toast.makeText(context, "กรุณาเลือกโหมด Static 1 หรือ 2 ก่อน", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("ใช้สี")
-                    }
-                }
-            }
-
-            // ===== ส่วนที่ 6: ตอบสนองต่อเสียง =====
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("ตอบสนองต่อเสียง", style = MaterialTheme.typography.titleMedium)
-                        Spacer(modifier = Modifier.weight(1f))
-                        Switch(
-                            checked = isAudioEnabled,
-                            onCheckedChange = { checked ->
-                                isAudioEnabled = checked
-                                if (isConnected) {
-                                    bleManager.sendWriteBitMask(0, 1, if (checked) 1 else 0)
-                                }
-                            }
-                        )
-                    }
-
-                    if (isAudioEnabled) {
-                        Spacer(modifier = Modifier.height(16.dp))
-
-                        Text("ความไวเสียง: ${audioGain.toInt()}%", style = MaterialTheme.typography.bodyMedium)
-                        Slider(value = audioGain, onValueChange = { audioGain = it }, valueRange = 0f..300f, steps = 300, modifier = Modifier.fillMaxWidth())
-
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        Text("เกณฑ์ตัดเสียงเงียบ: ${noiseFloor.toInt()}", style = MaterialTheme.typography.bodyMedium)
-                        Slider(value = noiseFloor, onValueChange = { noiseFloor = it }, valueRange = 0f..500f, steps = 500, modifier = Modifier.fillMaxWidth())
-
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Button(
-                            onClick = {
-                                if (isConnected) {
-                                    bleManager.sendWriteSingleReg(10, audioGain.toInt())
-                                    bleManager.sendWriteSingleReg(11, noiseFloor.toInt())
-                                    Toast.makeText(context, "ตั้งค่าเสียงแล้ว!", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("ตั้งค่าเสียง")
-                        }
-                    }
-                }
-            }
-
-            // ===== ส่วนที่ 8: ค่า Realtime + VU Meter =====
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("ค่า Realtime", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    // VU Meter
-                    Text("ระดับเสียง (ADC): ${(audioLevel.toFloat() / 4095f * 100f).toUInt()}%", style = MaterialTheme.typography.bodySmall)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    VuMeter(level = audioLevel)
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Row(modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("โหมดปัจจุบัน", style = MaterialTheme.typography.bodySmall)
-                            Text(
-                                if (activeMode < MODE_NAMES.size) MODE_NAMES[activeMode] else "Unknown ($activeMode)",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("เวลาทำงาน", style = MaterialTheme.typography.bodySmall)
-                            Text(
-                                "${"%02d".format(Locale.US, uptime / 3600)}:${"%02d".format(Locale.US, (uptime % 3600) / 60)}:${"%02d".format(Locale.US, (uptime % 3600) % 60)}",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-                }
-            }
-
-            // ===== ส่วนที่ 7: บันทึกการตอบสนอง =====
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("บันทึกการตอบสนอง", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        responseText,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
         }
     }
 }
 
-// --- Helper Functions ---
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ControlTabContent(
+    bleManager: BleManager,
+    context: android.content.Context,
+    isConnected: Boolean, onIsConnectedChange: (Boolean) -> Unit,
+    isConnecting: Boolean, onIsConnectingChange: (Boolean) -> Unit,
+    isScanning: Boolean, onIsScanningChange: (Boolean) -> Unit,
+    foundDevice: BluetoothDevice?,
+    deviceName: String, onDeviceNameChage: (String)->Unit,
+    selectedModeIndex: Int, onSelectedModeChange: (Int) -> Unit,
+    brightness: Float, onBrightnessChange: (Float) -> Unit,
+    speed: Float, onSpeedChange: (Float) -> Unit,
+    isAudioEnabled: Boolean, onAudioEnabledChange: (Boolean) -> Unit,
+    audioGain: Float, onAudioGainChange: (Float) -> Unit,
+    noiseFloor: Float, onNoiseFloorChange: (Float) -> Unit,
+    audioBrightMin: Float, onAudioBrightMinChange: (Float) -> Unit,
+    audioBrightMax: Float, onAudioBrightMaxChange: (Float) -> Unit,
+    permissionLauncher: androidx.activity.result.ActivityResultLauncher<Array<String>>
+) {
+    Column(modifier = Modifier
+        .fillMaxSize()
+        .verticalScroll(rememberScrollState())
+        .padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text("การเชื่อมต่อ", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Button(
+                    onClick = {
+                        if (bleManager.isConnected) {
+                            bleManager.disconnect()
+                            // ไม่ต้อง set state เอง เพราะ callback จะจัดการให้
+                        }
+                        else if (isConnecting) {
+                            // กำลังเชื่อมต่ออยู่ ห้ามกดซ้ำ
+                            Toast.makeText(context, "กำลังเชื่อมต่อ...", Toast.LENGTH_SHORT).show()
+                        }
+                        else if (foundDevice != null) {
+                            onIsConnectingChange(true)
+                            onDeviceNameChage("กำลังเชื่อมต่อ...")
+                            bleManager.connect(foundDevice!!)
+                        }
+                        else {
+                            // เริ่มสแกนใหม่
+                            if (!bleManager.isScanning) {
+                                checkPermissionsAndRequest(context, permissionLauncher) {
+                                    bleManager.startScan()
+                                    onIsScanningChange(true)
+                                    onDeviceNameChage("กำลังสแกนหา LED-Strip-01...")
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !isConnecting, // ปิดปุ่มตอนกำลังเชื่อมต่อ
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = when {
+                            bleManager.isConnected -> MaterialTheme.colorScheme.error
+                            isConnecting -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f)
+                            foundDevice != null -> Color(0xFF8aff99)
+                            else -> MaterialTheme.colorScheme.primary
+                        }
+                    )
+                ) {
+                    Text(
+                        when {
+                            bleManager.isConnected -> "ตัดการเชื่อมต่อ"
+                            isConnecting -> "กำลังเชื่อมต่อ..."
+                            bleManager.isScanning -> "กำลังสแกน..."
+                            foundDevice != null -> "เชื่อมต่อ"
+                            else -> "สแกน"
+                        }
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(deviceName, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text("โหมดแอนิเมชัน", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(8.dp))
+                var expanded by remember { mutableStateOf(false) }
+                ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = !expanded }) {
+                    OutlinedTextField(
+                        value = MODE_NAMES[selectedModeIndex], onValueChange = {}, readOnly = true, label = { Text("เลือกโหมด") },
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .menuAnchor(
+                                type = ExposedDropdownMenuAnchorType.PrimaryNotEditable,
+                                enabled = true
+                            )
+                    )
+                    ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                        MODE_NAMES.forEachIndexed { index, mode ->
+                            DropdownMenuItem(text = { Text(mode) }, onClick = { onSelectedModeChange(index); expanded = false })
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(onClick = { if (isConnected) bleManager.queueWriteSingleReg(1, selectedModeIndex) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("ใช้โหมด")
+                }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text("ความสว่าง: ${(brightness.toInt() / 255f * 100f).toInt()}%", style = MaterialTheme.typography.titleMedium)
+                Slider(value = brightness, onValueChange = onBrightnessChange, valueRange = 0f..255f, steps = 254, modifier = Modifier.fillMaxWidth())
+                Button(onClick = { if (isConnected) bleManager.queueWriteSingleReg(6, brightness.toInt()) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("ตั้งค่าความสว่าง")
+                }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text("ความเร็ว (เฟรม): ${speed.toInt()} ms", style = MaterialTheme.typography.titleMedium)
+                Slider(value = speed, onValueChange = onSpeedChange , valueRange = 5f..200f, steps = 195, modifier = Modifier.fillMaxWidth())
+                Button(onClick = { if (isConnected) bleManager.queueWriteSingleReg(2, speed.toInt()) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("ตั้งค่าความเร็ว")
+                }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("ตอบสนองต่อเสียง", style = MaterialTheme.typography.titleMedium)
+                    Spacer(modifier = Modifier.weight(1f))
+                    Switch(checked = isAudioEnabled, onCheckedChange = {
+                        onAudioEnabledChange(it)
+                        if (isConnected) {
+                            bleManager.queueWriteBitMask(0, 1, if (it) 1 else 0)
+                            if (it) bleManager.queueWriteSingleReg(9, 0xFFFF) else bleManager.queueWriteSingleReg(9, 0x0000)
+                        }
+                    })
+                }
+                if (isAudioEnabled) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("ความไวเสียง: ${audioGain.toInt()}%", style = MaterialTheme.typography.bodyMedium)
+                    Slider(value = audioGain, onValueChange = onAudioGainChange, valueRange = 0f..300f, steps = 300, modifier = Modifier.fillMaxWidth())
+                    Text("เกณฑ์ตัดเสียงเงียบ: ${noiseFloor.toInt()}", style = MaterialTheme.typography.bodyMedium)
+                    Slider(value = noiseFloor, onValueChange = onNoiseFloorChange, valueRange = 0f..500f, steps = 500, modifier = Modifier.fillMaxWidth())
+                    Button(onClick = {
+                        if (isConnected) {
+                            bleManager.queueWriteSingleReg(10, audioGain.toInt())
+                            bleManager.queueWriteSingleReg(11, noiseFloor.toInt())
+                        }
+                    }, modifier = Modifier.fillMaxWidth()) {
+                        Text("ตั้งค่าเสียง")
+                    }
+                }
+            }
+        }
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text("ช่วงความสว่างเสียง (Brightness Range)", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Text("ขั้นต่ำ: ${audioBrightMin.toInt()}%", style = MaterialTheme.typography.bodySmall)
+                Slider(
+                    value = audioBrightMin,
+                    onValueChange = onAudioBrightMinChange,
+                    valueRange = 0f..100f,
+                    steps = 100,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text("สูงสุด: ${audioBrightMax.toInt()}%", style = MaterialTheme.typography.bodySmall)
+                Slider(
+                    value = audioBrightMax,
+                    onValueChange = onAudioBrightMaxChange,
+                    valueRange = 0f..100f,
+                    steps = 100,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(onClick = {
+                    if (isConnected) {
+                        bleManager.queueWriteSingleReg(16, audioBrightMin.toInt())
+                        bleManager.queueWriteSingleReg(17, audioBrightMax.toInt())
+                        Toast.makeText(context, "ตั้งค่าช่วงความสว่างแล้ว", Toast.LENGTH_SHORT).show()
+                    }
+                }, modifier = Modifier.fillMaxWidth()) {
+                    Text("ตั้งค่าช่วงความสว่าง")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ColorTabContent(
+    bleManager: BleManager, context: android.content.Context, isConnected: Boolean, selectedModeIndex: Int,
+    colorR: Float, colorG: Float, colorB: Float,
+    onColorRChange: (Float) -> Unit, onColorGChange: (Float) -> Unit, onColorBChange: (Float) -> Unit,
+    pixelColors: MutableList<Color>, selectedPixelIndex: Int, isEraserActive: Boolean,
+    onPixelClick: (Int) -> Unit, onEraseToggle: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+
+    Column(modifier = Modifier
+        .fillMaxSize()
+        .verticalScroll(rememberScrollState())
+        .padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text("สีคงที่ (Static 1 & 2)", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(8.dp))
+                Box(modifier = Modifier
+                    .fillMaxWidth()
+                    .height(40.dp)
+                    .padding(4.dp), contentAlignment = Alignment.Center) {
+                    Surface(color = Color(colorR / 255f, colorG / 255f, colorB / 255f), shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxSize()) {}
+                    Text("R:${colorR.toInt()} G:${colorG.toInt()} B:${colorB.toInt()}", color = if ((colorR + colorG + colorB) > 382) Color.Black else Color.White)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("R", color = Color.Red, modifier = Modifier.width(24.dp))
+                    Slider(value = colorR, onValueChange = onColorRChange, valueRange = 0f..255f, steps = 254, modifier = Modifier.weight(1f))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("G", color = Color.Green, modifier = Modifier.width(24.dp))
+                    Slider(value = colorG, onValueChange = onColorGChange, valueRange = 0f..255f, steps = 254, modifier = Modifier.weight(1f))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("B", color = Color.Blue, modifier = Modifier.width(24.dp))
+                    Slider(value = colorB, onValueChange = onColorBChange, valueRange = 0f..255f, steps = 254, modifier = Modifier.weight(1f))
+                }
+                Button(onClick = {
+                    if (isConnected && (selectedModeIndex == 11 || selectedModeIndex == 12)) {
+                        scope.launch {
+                            val colorHigh = colorR.toInt()
+                            val colorLow = (colorG.toInt() shl 8) or colorB.toInt()
+                            val regOffset = if (selectedModeIndex == 12) 7 else 4
+
+                            // ใช้ queue และลบ delay ทิ้งได้เลย เพราะ Queue Worker จะเว้นระยะ 100ms ให้เอง!
+                            bleManager.queueWriteSingleReg(1, selectedModeIndex)
+                            bleManager.queueWriteSingleReg(regOffset, colorHigh)
+                            bleManager.queueWriteSingleReg(regOffset + 1, colorLow)
+
+                            Toast.makeText(context, "ตั้งค่าสีแล้ว!", Toast.LENGTH_SHORT).show()
+                        }
+                    } else {
+                        Toast.makeText(context, "กรุณาเลือกโหมด Static 1 หรือ 2 ก่อน", Toast.LENGTH_SHORT).show()
+                    }
+                }, modifier = Modifier.fillMaxWidth()) {
+                    Text("ใช้สี (Static)")
+                }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text("กำหนดสีเอง (Custom Pixel)", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(
+                    onClick = { if (isConnected) bleManager.queueWriteSingleReg(1, 13) },
+                    modifier = Modifier.fillMaxWidth(), enabled = isConnected
+                ) {
+                    Text("ใช้งานโหมด Custom Pixel")
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+                Text("เลือกสีแล้วแตะที่ดวงไฟด้านล่าง", style = MaterialTheme.typography.bodyMedium)
+
+                Box(modifier = Modifier
+                    .fillMaxWidth()
+                    .height(40.dp)
+                    .padding(4.dp), contentAlignment = Alignment.Center) {
+                    Surface(color = Color(colorR / 255f, colorG / 255f, colorB / 255f), shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxSize()) {}
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("ตารางดวงไฟ", style = MaterialTheme.typography.bodyMedium)
+                    Spacer(modifier = Modifier.weight(1f))
+                    Button(
+                        onClick = onEraseToggle,
+                        colors = ButtonDefaults.buttonColors(containerColor = if (isEraserActive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary)
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = "Eraser", modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(if (isEraserActive) "ยกเลิกลบ" else "ยางลบ")
+                    }
+                }
+
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(15),
+                    modifier = Modifier
+                        .height(200.dp)
+                        .fillMaxWidth(),
+                    contentPadding = PaddingValues(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    items(pixelColors.size) { index ->
+                        val isSelected = selectedPixelIndex == index
+                        Box(
+                            modifier = Modifier
+                                .aspectRatio(1f)
+                                .background(pixelColors[index], shape = CircleShape)
+                                .border(
+                                    width = if (isSelected) 2.dp else 0.dp,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                    shape = CircleShape
+                                )
+                                .clickable {
+                                    if (isEraserActive) {
+                                        pixelColors[index] = Color.Black
+                                    } else {
+                                        pixelColors[index] =
+                                            Color(colorR / 255f, colorG / 255f, colorB / 255f)
+                                    }
+                                    onPixelClick(index)
+                                }
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+                Button(
+                    onClick = {
+                        if (isConnected) {
+                            bleManager.sendCustomPixels(0, pixelColors)
+                            Toast.makeText(context, "ส่งค่าสีทั้งหมดแล้ว!", Toast.LENGTH_SHORT).show()
+                            Log.d("BleManager", "pixelColors $pixelColors")
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(), enabled = isConnected
+                ) {
+                    Text("ส่งค่าสีทั้งหมดไปยัง LED")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun StatusTabContent(audioLevel: Int, uptime: Long, activeMode: Int, responseText: String) {
+    Column(modifier = Modifier
+        .fillMaxSize()
+        .verticalScroll(rememberScrollState())
+        .padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text("ค่า Realtime", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(12.dp))
+                Text("ระดับเสียง (ADC): ${(audioLevel.toFloat() / 4095f * 100f).toUInt()}%", style = MaterialTheme.typography.bodySmall)
+                Spacer(modifier = Modifier.height(4.dp))
+                VuMeter(level = audioLevel)
+                Spacer(modifier = Modifier.height(16.dp))
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("โหมดปัจจุบัน", style = MaterialTheme.typography.bodySmall)
+                        val modeName = if (activeMode < MODE_NAMES.size) MODE_NAMES[activeMode] else "Unknown ($activeMode)"
+                        Text(modeName, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("เวลาทำงาน", style = MaterialTheme.typography.bodySmall)
+                        Text("${"%02d".format(Locale.US, uptime / 3600)}:${"%02d".format(Locale.US, (uptime % 3600) / 60)}:${"%02d".format(Locale.US, (uptime % 3600) % 60)}", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            }
+        }
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text("บันทึกการตอบสนอง", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(responseText, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, modifier = Modifier.fillMaxWidth())
+            }
+        }
+    }
+}
 
 private fun checkPermissionsAndRequest(
     context: android.content.Context,
@@ -641,34 +684,18 @@ private fun checkPermissionsAndRequest(
     onGranted: () -> Unit
 ) {
     val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        arrayOf(
-            Manifest.permission.BLUETOOTH_SCAN,
-            Manifest.permission.BLUETOOTH_CONNECT
-        )
+        arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
     } else {
         arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
     }
-
-    val notGranted = permissions.filter {
-        ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
-    }
-
-    if (notGranted.isEmpty()) {
-        onGranted()
-    } else {
-        permissionLauncher.launch(notGranted.toTypedArray())
-    }
+    val notGranted = permissions.filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }
+    if (notGranted.isEmpty()) onGranted() else permissionLauncher.launch(notGranted.toTypedArray())
 }
 
 @SuppressLint("MissingPermission")
-private fun startScanning(
-    bleManager: BleManager,
-    context: android.content.Context,
-    onDeviceNameUpdate: (String) -> Unit
-) {
+private fun startScanning(bleManager: BleManager, context: android.content.Context, onDeviceNameUpdate: (String) -> Unit) {
     val bluetoothManager = context.getSystemService(android.content.Context.BLUETOOTH_SERVICE) as BluetoothManager
     val bluetoothAdapter = bluetoothManager.adapter
-
     if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
         if (!bluetoothAdapter.isEnabled) {
             val enableBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
@@ -677,7 +704,6 @@ private fun startScanning(
             return
         }
     }
-
     onDeviceNameUpdate("กำลังสแกนหา LED-Strip-01...")
     bleManager.startScan()
 }
@@ -692,22 +718,15 @@ fun VuMeter(level: Int, maxLevel: Int = 4095) {
         val barWidth = size.width / segments
         val gap = 2.dp.toPx()
         val actualBarWidth = barWidth - gap
-
         for (i in 0 until segments) {
             val threshold = (i + 1).toFloat() / segments
             val isActive = ratio >= threshold
-
             val color = when {
-                i < 18 -> Color(0xFF4CAF50) // เขียว
-                i < 26 -> Color(0xFFFFEB3B) // เหลือง
-                else -> Color(0xFFF44336)   // แดง
+                i < 18 -> Color(0xFF4CAF50)
+                i < 26 -> Color(0xFFFFEB3B)
+                else -> Color(0xFFF44336)
             }
-
-            drawRect(
-                color = if (isActive) color else Color.Gray.copy(alpha = 0.2f),
-                topLeft = Offset(i * barWidth, 0f),
-                size = Size(actualBarWidth, size.height)
-            )
+            drawRect(color = if (isActive) color else Color.Gray.copy(alpha = 0.2f), topLeft = Offset(i * barWidth, 0f), size = Size(actualBarWidth, size.height))
         }
     }
 }
