@@ -49,6 +49,10 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.time.DurationUnit
 import kotlin.time.toDuration
+import android.net.Uri
+import android.provider.OpenableColumns
+import kotlinx.coroutines.Dispatchers
+import androidx.compose.material.icons.filled.Build
 
 val MODE_NAMES = listOf(
     "รุ้งวน (Rainbow)",
@@ -121,6 +125,17 @@ fun MainScreen(bleManager: BleManager) {
     var audioBrightMin by remember { mutableFloatStateOf(10f) } // ค่าเริ่มต้น 10%
     var audioBrightMax by remember { mutableFloatStateOf(100f) } // ค่าเริ่มต้น 100%
 
+    // OTA
+    var otaUri by remember { mutableStateOf<Uri?>(null) }
+    var otaFileName by remember { mutableStateOf("") }
+    var otaFileSize by remember { mutableLongStateOf(0L) }
+    var otaProgress by remember { mutableFloatStateOf(0f) }
+    var otaStatus by remember { mutableStateOf("ยังไม่ได้เลือกไฟล์ firmware") }
+    var isOtaRunning by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    var otaEtaText by remember { mutableStateOf("") }
+    var otaStartMillis by remember { mutableLongStateOf(0L) }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions: Map<String, Boolean> ->
@@ -128,6 +143,25 @@ fun MainScreen(bleManager: BleManager) {
             startScanning(bleManager, context) { name -> deviceName = name }
         } else {
             Toast.makeText(context, "จำเป็นต้องได้รับอนุญาต Bluetooth", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val otaFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            otaUri = uri
+            otaFileName = ""
+            otaFileSize = 0L
+            context.contentResolver.query(uri, null, null, null, null)?.use {
+                if (it.moveToFirst()) {
+                    val nameIdx = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = it.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) otaFileName = it.getString(nameIdx) ?: ""
+                    if (sizeIdx >= 0 && !it.isNull(sizeIdx)) otaFileSize = it.getLong(sizeIdx)
+                }
+            }
+            otaStatus = "พร้อมอัปเดต: $otaFileName (${otaFileSize} bytes)"
         }
     }
 
@@ -210,7 +244,7 @@ fun MainScreen(bleManager: BleManager) {
                 bleManager.queueReadInputReg(0, 6)
                 while (isConnected) {
                     delay(250.toDuration(DurationUnit.MILLISECONDS))
-                    bleManager.queueReadInputReg(0, 6)
+                    if (!bleManager.isOtaRunning) bleManager.queueReadInputReg(0, 6)
                 }
             }
         }
@@ -228,6 +262,37 @@ fun MainScreen(bleManager: BleManager) {
                 bleManager.queueReadHoldReg(startAddr, qty * 2) // ใช้ queue
                 delay(150.toDuration(DurationUnit.MILLISECONDS))
             }
+        }
+    }
+
+    fun startOta() {
+        val uri = otaUri ?: return
+        scope.launch(Dispatchers.IO) {
+            isOtaRunning = true
+            otaProgress = 0f
+            otaStatus = "กำลังอ่านไฟล์..."
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            if (bytes == null) {
+                otaStatus = "❌ ไม่สามารถอ่านไฟล์ได้"
+                isOtaRunning = false
+                return@launch
+            }
+            otaStatus = "กำลังส่ง firmware (${bytes.size} bytes)..."
+            otaStartMillis = System.currentTimeMillis()
+            otaEtaText = "กำลังคำนวณเวลา..."
+            val success = bleManager.performOtaUpdate(bytes) { current, total ->
+                val p = current.toFloat() / total
+                otaProgress = p
+                val elapsed = System.currentTimeMillis() - otaStartMillis
+                otaEtaText = if (p > 0.02f) {
+                    // เหลือเวลา ≈ elapsed * (1-p) / p
+                    val secs = ((elapsed * (1f - p) / p) / 1000).toInt()
+                    if (secs < 60) "เหลือเวลาโดยประมาณ ~$secs วินาที"
+                    else "เหลือเวลาโดยประมาณ ~${secs / 60} นาที ${secs % 60} วินาที"
+                } else "กำลังคำนวณเวลา..."
+            }
+            isOtaRunning = false
+            otaEtaText = ""
         }
     }
 
@@ -261,6 +326,12 @@ fun MainScreen(bleManager: BleManager) {
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 }
                 )
+                NavigationBarItem(
+                    icon = { Icon(Icons.Default.Build, contentDescription = "OTA") },
+                    label = { Text("OTA") },
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 }
+                )
             }
         }
     ) { paddingValues ->
@@ -293,6 +364,17 @@ fun MainScreen(bleManager: BleManager) {
                     { selectedPixelIndex = it }, { isEraserActive = !isEraserActive }
                 )
                 2 -> StatusTabContent(audioLevel, uptime, activeMode, responseText)
+                3 -> OtaTabContent(
+                    isConnected = isConnected,
+                    isOtaRunning = isOtaRunning,
+                    otaFileName = otaFileName,
+                    otaFileSize = otaFileSize,
+                    otaProgress = otaProgress,
+                    otaStatus = otaStatus,
+                    onPickFile = { otaFileLauncher.launch(arrayOf("*/*")) },
+                    onStartOta = { startOta() },
+                    otaEtaText = otaEtaText
+                )
             }
         }
     }
@@ -727,6 +809,58 @@ fun VuMeter(level: Int, maxLevel: Int = 4095) {
                 else -> Color(0xFFF44336)
             }
             drawRect(color = if (isActive) color else Color.Gray.copy(alpha = 0.2f), topLeft = Offset(i * barWidth, 0f), size = Size(actualBarWidth, size.height))
+        }
+    }
+}
+
+@Composable
+fun OtaTabContent(
+    isConnected: Boolean,
+    isOtaRunning: Boolean,
+    otaFileName: String,
+    otaFileSize: Long,
+    otaProgress: Float,
+    otaStatus: String,
+    onPickFile: () -> Unit,
+    onStartOta: () -> Unit,
+    otaEtaText: String
+) {
+    Column(modifier = Modifier
+        .fillMaxSize()
+        .verticalScroll(rememberScrollState())
+        .padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text("อัปเดตเฟิร์มแวร์ผ่าน BLE (OTA)", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(onClick = onPickFile, enabled = isConnected && !isOtaRunning,
+                    modifier = Modifier.fillMaxWidth()) {
+                    Text("เลือกไฟล์ firmware (.bin)")
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                if (otaFileName.isNotEmpty()) {
+                    Text("ไฟล์: $otaFileName", style = MaterialTheme.typography.bodySmall)
+                    Text("ขนาด: $otaFileSize bytes", style = MaterialTheme.typography.bodySmall)
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(onClick = onStartOta,
+                    enabled = isConnected && !isOtaRunning && otaFileName.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth()) {
+                    Text(if (isOtaRunning) "กำลังอัปเดต..." else "เริ่มอัปเดต OTA")
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+                // Progress bar (ไม่พึ่ง LinearProgressIndicator เพื่อรองรับ material3 ทุกเวอร์ชัน)
+                Box(modifier = Modifier.fillMaxWidth().height(8.dp).background(if (isOtaRunning) Color.LightGray else Color.Transparent)) {
+                    Box(modifier = Modifier.fillMaxHeight().fillMaxWidth(otaProgress.coerceIn(0f, 1f))
+                        .background(Color(0xff32a852)))
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text("ความคืบหน้า: ${(otaProgress * 100).toInt()}%", style = MaterialTheme.typography.bodyMedium)
+                if (otaEtaText.isNotEmpty()) {
+                    Text(otaEtaText, style = MaterialTheme.typography.bodySmall)
+                }
+                Text(otaStatus, style = MaterialTheme.typography.bodySmall)
+            }
         }
     }
 }

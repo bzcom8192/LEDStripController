@@ -7,11 +7,14 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.content.Context
 import android.util.Log
+import androidx.compose.ui.graphics.Color
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import kotlin.time.DurationUnit
@@ -58,8 +61,11 @@ class BleManager(private val context: Context) {
 
     private val rxBuffer = ByteArrayOutputStream()
     // 🔥 ตัวแปรสำหรับรอ Callback การเขียน
-    private var writeDeferred: kotlinx.coroutines.CompletableDeferred<Boolean>? = null
+    private var writeDeferred: CompletableDeferred<Boolean>? = null
     private var pendingReadStartAddr: Int = -1
+
+    var isOtaRunning = false; private set
+    private var otaAckDeferred: CompletableDeferred<Int>? = null
 
     // 🔥 2. Centralized Queue (Channel) รองรับคำสั่งค้างได้ 64 คำสั่ง (Backpressure)
     private val commandChannel = Channel<BleCommand>(capacity = 64)
@@ -89,7 +95,7 @@ class BleManager(private val context: Context) {
 
     private suspend fun processCommandQueue() {
         for (command in commandChannel) {
-            var success = false
+            var success: Boolean = false
 
             when (command) {
                 is BleCommand.WriteSingle -> success = sendWriteSingleRegDirect(command.addr, command.value)
@@ -105,7 +111,7 @@ class BleManager(private val context: Context) {
             if (success) {
                 // 🔥 รอแค่ 50ms ก็พอ! เพราะเรารอ Callback การส่งเสร็จไปแล้ว
                 // 50ms นี้มีไว้เพื่อให้ ESP32 มีเวลาประกอบ Fragment และตอบกลับ (Response) ก่อนที่คำสั่งถัดไปจะมาถึง
-                kotlinx.coroutines.delay(50.toDuration(kotlin.time.DurationUnit.MILLISECONDS))
+                delay(50.toDuration(DurationUnit.MILLISECONDS))
             } else {
                 Log.e(TAG, "Command failed, skipping delay to prevent queue stall")
             }
@@ -137,7 +143,7 @@ class BleManager(private val context: Context) {
         val char = writeCharacteristic ?: return false
         if (!isConnected) return false
 
-        writeDeferred = kotlinx.coroutines.CompletableDeferred()
+        writeDeferred = CompletableDeferred()
         char.value = buildFrame(0x06, address, value)
         gatt?.writeCharacteristic(char)
 
@@ -162,7 +168,7 @@ class BleManager(private val context: Context) {
         fullFrame[frame.size + 1] = (crc shr 8 and 0xFF).toByte()
         fullFrame[frame.size + 2] = (crc and 0xFF).toByte()
 
-        writeDeferred = kotlinx.coroutines.CompletableDeferred()
+        writeDeferred = CompletableDeferred()
         char.value = fullFrame
         gatt?.writeCharacteristic(char)
 
@@ -209,12 +215,12 @@ class BleManager(private val context: Context) {
         fullFrame[payloadSize + 1] = (crc shr 8 and 0xFF).toByte()
         fullFrame[payloadSize + 2] = (crc and 0xFF).toByte()
 
-        writeDeferred = kotlinx.coroutines.CompletableDeferred()
+        writeDeferred = CompletableDeferred()
         char.value = fullFrame
         gatt?.writeCharacteristic(char)
 
         // Debug: พิมพ์เฉพาะ 10 byte แรกเพื่อดูโครงสร้าง
-        val debugBytes = fullFrame.copyOf(minOf(10, fullFrame.size))
+//        val debugBytes = fullFrame.copyOf(minOf(10, fullFrame.size))
 //        Log.d(TAG, "Send Multi Frame: ${debugBytes.joinToString(" ") { "%02X".format(it) }}")
 
         return writeDeferred?.await() ?: false
@@ -224,7 +230,7 @@ class BleManager(private val context: Context) {
         val char = writeCharacteristic ?: return false
         if (!isConnected) return false
 
-        writeDeferred = kotlinx.coroutines.CompletableDeferred()
+        writeDeferred = CompletableDeferred()
         char.value = buildFrame(0x04, startAddr, quantity)
         gatt?.writeCharacteristic(char)
 
@@ -235,7 +241,7 @@ class BleManager(private val context: Context) {
         val char = writeCharacteristic ?: return false
         if (!isConnected) return false
 
-        writeDeferred = kotlinx.coroutines.CompletableDeferred()
+        writeDeferred = CompletableDeferred()
         char.value = buildFrame(0x03, startAddr, quantity)
         gatt?.writeCharacteristic(char)
 
@@ -318,7 +324,7 @@ class BleManager(private val context: Context) {
     }
 
     // 🔥 6. ฟังก์ชันส่ง Custom Pixel ที่ใช้ Queue อย่างถูกต้อง
-    fun sendCustomPixels(startLed: Int, colors: List<androidx.compose.ui.graphics.Color>) {
+    fun sendCustomPixels(startLed: Int, colors: List<Color>) {
         if (!isConnected || writeCharacteristic == null) return
 
         CoroutineScope(Dispatchers.IO).launch {
@@ -354,6 +360,114 @@ class BleManager(private val context: Context) {
             }
 //            Log.d(TAG, "✅ Custom Pixels queued successfully")
         }
+    }
+
+    private fun buildOtaStartFrame(size: Int): ByteArray {
+        val frame = ByteArray(8)
+        frame[0] = DEVICE_ID.toByte()
+        frame[1] = 0x80.toByte() // OTA_START
+        frame[2] = (size shr 24 and 0xFF).toByte()
+        frame[3] = (size shr 16 and 0xFF).toByte()
+        frame[4] = (size shr 8 and 0xFF).toByte()
+        frame[5] = (size and 0xFF).toByte()
+        val crc = calculateCRC16(frame)
+        val fullFrame = ByteArray(frame.size + 3)
+        fullFrame[0] = (frame.size + 2).toByte()
+        System.arraycopy(frame, 0, fullFrame, 1, frame.size)
+        fullFrame[frame.size + 1] = (crc shr 8 and 0xFF).toByte()
+        fullFrame[frame.size + 2] = (crc and 0xFF).toByte()
+        return fullFrame
+    }
+
+    private fun buildOtaDataFrame(data: ByteArray): ByteArray {
+        val frame = ByteArray(2 + data.size)
+        frame[0] = DEVICE_ID.toByte()
+        frame[1] = 0x81.toByte() // OTA_DATA
+        System.arraycopy(data, 0, frame, 2, data.size)
+        val crc = calculateCRC16(frame)
+        val fullFrame = ByteArray(frame.size + 3)
+        fullFrame[0] = (frame.size + 2).toByte()
+        System.arraycopy(frame, 0, fullFrame, 1, frame.size)
+        fullFrame[frame.size + 1] = (crc shr 8 and 0xFF).toByte()
+        fullFrame[frame.size + 2] = (crc and 0xFF).toByte()
+        return fullFrame
+    }
+
+    private fun buildOtaEndFrame(): ByteArray {
+        val frame = ByteArray(2)
+        frame[0] = DEVICE_ID.toByte()
+        frame[1] = 0x82.toByte() // OTA_END
+        val crc = calculateCRC16(frame)
+        val fullFrame = ByteArray(frame.size + 3)
+        fullFrame[0] = (frame.size + 2).toByte()
+        System.arraycopy(frame, 0, fullFrame, 1, frame.size)
+        fullFrame[frame.size + 1] = (crc shr 8 and 0xFF).toByte()
+        fullFrame[frame.size + 2] = (crc and 0xFF).toByte()
+        return fullFrame
+    }
+
+    // 🔥 ฟังก์ชันหลักสำหรับส่ง OTA (ใช้ Coroutine)
+    suspend fun performOtaUpdate(firmware: ByteArray, onProgress: (Int, Int) -> Unit): Boolean {
+        if (!isConnected || writeCharacteristic == null) return false
+        isOtaRunning = true
+
+        val char = writeCharacteristic!!
+        char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        val chunkSize = 236
+        var success = false
+
+        try {
+            // 1. OTA_START
+            otaAckDeferred = CompletableDeferred()
+            char.value = buildOtaStartFrame(firmware.size)
+            gatt?.writeCharacteristic(char)
+
+            val startAck = withTimeoutOrNull(5000) { otaAckDeferred?.await() }
+            if (startAck != ((0x80 shl 8) or 0x01)) {
+                Log.e(TAG, "OTA_START failed or timeout. Ack: $startAck")
+                return false
+            }
+
+            // 2. OTA_DATA (Fire-and-forget)
+            val totalChunks = (firmware.size + chunkSize - 1) / chunkSize
+            for (i in 0 until totalChunks) {
+                if (!isConnected) break
+
+                val start = i * chunkSize
+                val end = minOf(start + chunkSize, firmware.size)
+                val chunk = firmware.copyOfRange(start, end)
+
+                char.value = buildOtaDataFrame(chunk)
+                gatt?.writeCharacteristic(char)
+
+                onProgress(i + 1, totalChunks)
+
+                if ((i + 1) % 400 == 0) delay(100) else delay(30)
+            }
+
+            if (!isConnected) return false
+
+            // 3. OTA_END
+            delay(1500.toDuration(DurationUnit.MILLISECONDS))
+            otaAckDeferred = CompletableDeferred()
+            char.value = buildOtaEndFrame()
+            gatt?.writeCharacteristic(char)
+
+            val endAck = withTimeoutOrNull(3000.toDuration(DurationUnit.MILLISECONDS)) { otaAckDeferred?.await() }
+            if (endAck == ((0x82 shl 8) or 0x01)) {
+                success = true
+            } else {
+                Log.w(TAG, "OTA_END ack mismatch or timeout. Ack: $endAck")
+            }
+
+        } catch (e: Exception) {
+            Log.e(TAG, "OTA Exception", e)
+        } finally {
+            isOtaRunning = false
+            otaAckDeferred = null
+            writeCharacteristic?.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT // 🔥 คืนค่า
+        }
+        return success
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
@@ -419,6 +533,17 @@ class BleManager(private val context: Context) {
                     if (remaining.isNotEmpty()) rxBuffer.write(remaining)
 
                     val funcCode = fullFrame[2].toInt() and 0xFF
+
+                    // 🔥 OTA ACK Interception
+                    if (funcCode == 0x80 || funcCode == 0x81 || funcCode == 0x82 || funcCode == 0x83) {
+                        if (fullFrame.size >= 7) {
+                            val dataVal = ((fullFrame[5].toInt() and 0xFF) shl 8) or (fullFrame[6].toInt() and 0xFF)
+                            otaAckDeferred?.complete((funcCode shl 8) or dataVal)
+                        }
+                        onCharacteristicReceived?.invoke(fullFrame)
+                        return
+                    }
+
                     val dataStart = 7
                     val dataEnd = expectedTotal - 2
 
