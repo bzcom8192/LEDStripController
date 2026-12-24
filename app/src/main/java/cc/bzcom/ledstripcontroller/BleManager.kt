@@ -22,9 +22,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -35,6 +36,8 @@ import java.util.UUID
 enum class DisconnectReason { USER, LINK_LOST, CONNECT_FAILED, TIMEOUT, SETUP_FAILED }
 
 enum class ScanEnd { FOUND, STOPPED, TIMEOUT, FAILED }
+
+enum class OtaResult { SUCCESS, MTU_TOO_SMALL, FAILED }
 
 /**
  * All state in this class is confined to the main thread: GATT and scan callbacks are posted to
@@ -56,7 +59,10 @@ class BleManager(private val context: Context) {
         private const val SETUP_TIMEOUT_MS = 10_000L
         private const val WRITE_TIMEOUT_MS = 5_000L
         private const val LED_COUNT_TIMEOUT_MS = 3_000L
-        private const val WRITE_ATTEMPTS = 20
+        private const val DEFAULT_MTU = 23
+        private const val WRITE_BUSY_MS = 400L
+        // The device can be busy erasing flash, and radio fades last longer than for a single command.
+        private const val OTA_WRITE_BUSY_MS = 5_000L
         private const val WRITE_RETRY_MS = 20L
         private const val MAX_REJECTED_WRITES = 5
         private const val COMMAND_GAP_MS = 10L
@@ -86,6 +92,8 @@ class BleManager(private val context: Context) {
     var onCharacteristicReceived: ((ByteArray) -> Unit)? = null
     var onInputRegisterReceived: ((IntArray) -> Unit)? = null
     var onHoldingRegisterReceived: ((Int, IntArray) -> Unit)? = null
+    /** A write that nobody waits for could not be delivered although the connection is still up. */
+    var onWriteFailed: (() -> Unit)? = null
 
     private val rxFrames = FrameAssembler()
     private var writeDeferred: CompletableDeferred<Boolean>? = null
@@ -93,15 +101,17 @@ class BleManager(private val context: Context) {
     private var ledCountDeferred: CompletableDeferred<Int?>? = null
     private var rejectedWrites = 0
     private var otaRejected = false
-    private val statusPoll = LedProtocol.readInput(0, LedProtocol.INPUT_POLL_COUNT)
-    private var statusPollQueued = false
 
     // Queue กลาง: ส่งทีละเฟรม และรอ callback ก่อนส่งเฟรมถัดไป
-    private val commandChannel = Channel<ByteArray>(capacity = 64)
+    private val commands =
+        CommandQueue(poll = Command(LedProtocol.readInput(0, LedProtocol.INPUT_POLL_COUNT), isWrite = false))
 
     init {
-        scope.launch { processCommandQueue() }
+        scope.launch { commands.run(::process) }
     }
+
+    /** Packet size agreed with the device. */
+    val mtu: Int get() = session?.mtu ?: DEFAULT_MTU
 
     // --- Scan ---
     private val scanCallback = object : ScanCallback() {
@@ -190,6 +200,7 @@ class BleManager(private val context: Context) {
         onCharacteristicReceived = null
         onInputRegisterReceived = null
         onHoldingRegisterReceived = null
+        onWriteFailed = null
         stopScan()
         disconnect()
         scope.cancel()
@@ -222,8 +233,7 @@ class BleManager(private val context: Context) {
         ended.writeCharacteristic = null
 
         rxFrames.reset()
-        while (commandChannel.tryReceive().isSuccess) { /* drop commands meant for the old link */ }
-        statusPollQueued = false
+        commands.clear() // they were meant for the old link
         writeDeferred?.complete(false)
         otaAckDeferred?.complete(-1)
         ledCountDeferred?.complete(null)
@@ -238,6 +248,7 @@ class BleManager(private val context: Context) {
     private inner class GattSession(val token: Int) : BluetoothGattCallback() {
         var gatt: BluetoothGatt? = null
         var writeCharacteristic: BluetoothGattCharacteristic? = null
+        var mtu = DEFAULT_MTU
         private var mtuRequested = false
         private var notifyRequested = false
 
@@ -273,6 +284,7 @@ class BleManager(private val context: Context) {
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) = onMain {
             Log.d(TAG, "MTU $mtu, status=$status")
+            if (status == BluetoothGatt.GATT_SUCCESS) this.mtu = mtu
             if (mtuRequested) enableNotifications(gatt)
         }
 
@@ -355,16 +367,17 @@ class BleManager(private val context: Context) {
     }
 
     /** Hands a frame to the Bluetooth stack, retrying while it is busy with another operation. */
-    private suspend fun writeFrame(frame: ByteArray, writeType: Int): Boolean {
-        repeat(WRITE_ATTEMPTS) {
-            val gatt = session?.gatt
-            val characteristic = session?.writeCharacteristic
-            if (!isConnected || gatt == null || characteristic == null) return false
-            if (tryWrite(gatt, characteristic, frame, writeType)) return true
-            delay(WRITE_RETRY_MS)
+    private suspend fun writeFrame(frame: ByteArray, writeType: Int, busyMs: Long = WRITE_BUSY_MS): Boolean {
+        val target = session ?: return false
+        return retryWhileBusy(busyMs, WRITE_RETRY_MS, canContinue = { isConnected && session === target }) {
+            val gatt = target.gatt
+            val characteristic = target.writeCharacteristic
+            gatt != null && characteristic != null && tryWrite(gatt, characteristic, frame, writeType)
         }
-        return false
     }
+
+    private suspend fun writeOtaFrame(frame: ByteArray) =
+        writeFrame(frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE, OTA_WRITE_BUSY_MS)
 
     private fun tryWrite(
         gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, frame: ByteArray, type: Int
@@ -378,51 +391,75 @@ class BleManager(private val context: Context) {
     }
 
     // --- Command queue ---
-    private suspend fun processCommandQueue() {
-        for (frame in commandChannel) {
-            if (frame === statusPoll) statusPollQueued = false
-            val target = session
-            if (!isConnected || target == null || isOtaRunning) continue
+    private suspend fun process(command: Command) {
+        val delivered = deliver(command.frame)
+        if (command.result != null) command.result.complete(delivered)
+        else if (!delivered && command.isWrite && isConnected) onWriteFailed?.invoke()
+    }
 
-            val ack = CompletableDeferred<Boolean>()
-            writeDeferred = ack
-            if (!writeFrame(frame, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)) {
-                Log.e(TAG, "Write rejected by the Bluetooth stack")
-                if (++rejectedWrites >= MAX_REJECTED_WRITES) endSession(target, DisconnectReason.LINK_LOST)
-                continue
-            }
-            rejectedWrites = 0
-            if (withTimeoutOrNull(WRITE_TIMEOUT_MS) { ack.await() } == null) {
-                // Unacknowledged for this long means the device is gone.
-                endSession(target, DisconnectReason.LINK_LOST)
-                continue
-            }
-            // The device handles a frame before it acknowledges the write, so its reply is already
-            // on the way. The gap only leaves room for a reply that needs several notifications.
-            delay(COMMAND_GAP_MS)
+    /** Sends one frame. True if the device has acknowledged it. */
+    private suspend fun deliver(frame: ByteArray): Boolean {
+        val target = session
+        if (!isConnected || target == null || isOtaRunning) return false
+
+        val ack = CompletableDeferred<Boolean>()
+        writeDeferred = ack
+        if (!writeFrame(frame, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)) {
+            Log.e(TAG, "Write rejected by the Bluetooth stack")
+            if (++rejectedWrites >= MAX_REJECTED_WRITES) endSession(target, DisconnectReason.LINK_LOST)
+            return false
         }
+        rejectedWrites = 0
+        val acknowledged = withTimeoutOrNull(WRITE_TIMEOUT_MS) { ack.await() }
+        if (acknowledged == null) {
+            // Unacknowledged for this long means the device is gone.
+            endSession(target, DisconnectReason.LINK_LOST)
+            return false
+        }
+        // The device handles a frame before it acknowledges the write, so its reply is already
+        // on the way. The gap only leaves room for a reply that needs several notifications.
+        delay(COMMAND_GAP_MS)
+        return acknowledged
     }
 
-    private fun enqueue(frame: ByteArray): Boolean =
-        isConnected && commandChannel.trySend(frame).isSuccess
+    private fun enqueue(command: Command): Boolean = isConnected && !isOtaRunning && commands.offer(command)
 
-    fun queueWriteSingleReg(address: Int, value: Int) = enqueue(LedProtocol.writeSingle(address, value))
+    private fun enqueueWrite(frame: ByteArray): Boolean {
+        val queued = enqueue(Command(frame, isWrite = true))
+        if (!queued) onWriteFailed?.invoke()
+        return queued
+    }
 
-    fun queueWriteMultiReg(startAddr: Int, values: IntArray) = enqueue(LedProtocol.writeMulti(startAddr, values))
+    /** Sends all frames and waits. True only if the device has acknowledged every one of them. */
+    private suspend fun writeAndWait(frames: List<ByteArray>): Boolean {
+        val results = frames.map { frame ->
+            val result = CompletableDeferred<Boolean>()
+            if (!enqueue(Command(frame, isWrite = true, result))) result.complete(false)
+            result
+        }
+        return results.awaitAll().all { it }
+    }
 
-    fun queueWriteBitMask(address: Int, bitPos: Int, bitVal: Int) = enqueue(LedProtocol.writeBit(address, bitPos, bitVal))
+    fun queueWriteSingleReg(address: Int, value: Int) = enqueueWrite(LedProtocol.writeSingle(address, value))
 
-    fun queueReadHoldReg(startAddr: Int, quantity: Int) = enqueue(LedProtocol.readHold(startAddr, quantity))
+    fun queueWriteBitMask(address: Int, bitPos: Int, bitVal: Int) = enqueueWrite(LedProtocol.writeBit(address, bitPos, bitVal))
 
-    /** Asks for the status registers. At most one request waits, so a slow link keeps room for commands. */
+    fun queueReadHoldReg(startAddr: Int, quantity: Int) =
+        enqueue(Command(LedProtocol.readHold(startAddr, quantity), isWrite = false))
+
+    /** Asks for the status registers. */
     fun pollStatus() {
-        if (!statusPollQueued && !isOtaRunning) statusPollQueued = enqueue(statusPoll)
+        if (isConnected && !isOtaRunning) commands.offerPoll()
     }
 
-    /** False if not everything could be queued. */
-    fun sendCustomPixels(startLed: Int, colors: List<Color>): Boolean {
+    /** Writes (address, value) pairs in order. True if the device has received all of them. */
+    suspend fun writeRegisters(vararg registers: Pair<Int, Int>): Boolean =
+        writeAndWait(registers.map { (address, value) -> LedProtocol.writeSingle(address, value) })
+
+    /** True if the device has received the whole picture. */
+    suspend fun sendCustomPixels(colors: List<Color>): Boolean {
         val chunkSize = 40 // ส่งทีละ 40 ดวง
-        return colors.chunked(chunkSize).withIndex().all { (chunkIndex, chunk) ->
+        val frames = colors.chunked(chunkSize).mapIndexed { chunkIndex, chunk ->
             // Reg คู่เก็บ R, Reg คี่เก็บ G(บน) B(ล่าง)
             val registers = IntArray(chunk.size * 2)
             chunk.forEachIndexed { j, color ->
@@ -430,9 +467,9 @@ class BleManager(private val context: Context) {
                 registers[j * 2] = high
                 registers[j * 2 + 1] = low
             }
-            val firstLed = startLed + chunkIndex * chunkSize
-            queueWriteMultiReg(LedProtocol.REG_CUSTOM_PIXELS + firstLed * 2, registers)
+            LedProtocol.writeMulti(LedProtocol.REG_CUSTOM_PIXELS + chunkIndex * chunkSize * 2, registers)
         }
+        return writeAndWait(frames)
     }
 
     // --- LED count ---
@@ -454,31 +491,26 @@ class BleManager(private val context: Context) {
     }
 
     // --- OTA ---
-    suspend fun performOtaUpdate(firmware: ByteArray, onProgress: (Int, Int) -> Unit): Boolean =
+    suspend fun performOtaUpdate(firmware: ByteArray, onProgress: (Int, Int) -> Unit): OtaResult =
         withContext(Dispatchers.Main.immediate) {
-            if (!isConnected || isOtaRunning) return@withContext false
+            if (!isConnected || isOtaRunning) return@withContext OtaResult.FAILED
+            if (mtu < LedProtocol.OTA_MIN_MTU) return@withContext OtaResult.MTU_TOO_SMALL
             isOtaRunning = true
             otaRejected = false
             var success = false
             try {
                 success = sendFirmware(firmware, onProgress)
-                success
+                if (success) OtaResult.SUCCESS else OtaResult.FAILED
             } finally {
-                // Otherwise the strip stays dark, waiting for the rest. Ignored if the link is gone.
-                if (!success) session?.let { current ->
-                    val gatt = current.gatt
-                    val characteristic = current.writeCharacteristic
-                    if (isConnected && gatt != null && characteristic != null) {
-                        tryWrite(gatt, characteristic, LedProtocol.otaAbort(), BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
-                    }
-                }
+                // Otherwise the strip stays dark, waiting for the rest. Gives up at once if the link is gone.
+                if (!success) withContext(NonCancellable) { writeOtaFrame(LedProtocol.otaAbort()) }
                 isOtaRunning = false
                 otaAckDeferred = null
             }
         }
 
     private suspend fun sendFirmware(firmware: ByteArray, onProgress: (Int, Int) -> Unit): Boolean {
-        val chunkSize = 236
+        val chunkSize = LedProtocol.OTA_CHUNK_BYTES
         if (!otaRequest(LedProtocol.otaStart(firmware.size), LedProtocol.FUNC_OTA_START, 5000)) return false
 
         // OTA_DATA (Fire-and-forget)
@@ -486,7 +518,7 @@ class BleManager(private val context: Context) {
         for (i in 0 until totalChunks) {
             val start = i * chunkSize
             val chunk = firmware.copyOfRange(start, minOf(start + chunkSize, firmware.size))
-            if (!writeFrame(LedProtocol.otaData(chunk), BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)) {
+            if (!writeOtaFrame(LedProtocol.otaData(chunk))) {
                 Log.e(TAG, "OTA chunk ${i + 1}/$totalChunks could not be sent")
                 return false
             }
@@ -505,7 +537,7 @@ class BleManager(private val context: Context) {
     private suspend fun otaRequest(frame: ByteArray, func: Int, timeoutMs: Long): Boolean {
         val reply = CompletableDeferred<Int>()
         otaAckDeferred = reply
-        if (!writeFrame(frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)) return false
+        if (!writeOtaFrame(frame)) return false
         val ack = withTimeoutOrNull(timeoutMs) { reply.await() }
         if (ack != ((func shl 8) or 1)) Log.e(TAG, "OTA command 0x%02X failed, ack=$ack".format(func))
         return ack == ((func shl 8) or 1)

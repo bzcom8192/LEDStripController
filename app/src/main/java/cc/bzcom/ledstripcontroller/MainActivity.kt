@@ -9,8 +9,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -48,6 +50,7 @@ import kotlinx.coroutines.delay
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.roundToInt
 import kotlin.time.DurationUnit
 import kotlin.time.toDuration
 import android.net.Uri
@@ -94,6 +97,8 @@ fun MainScreen(bleManager: BleManager) {
     var deviceName by remember { mutableStateOf("กดสแกนเพื่อค้นหาอุปกรณ์") }
     var foundDevice by remember { mutableStateOf<BluetoothDevice?>(null) }
 
+    // ค่าที่แสดงมาจากอุปกรณ์แล้ว ก่อนหน้านั้นห้ามส่งค่าจากแถบเลื่อน เพราะยังเป็น 0
+    var settingsLoaded by remember { mutableStateOf(false) }
     var selectedModeIndex by remember { mutableIntStateOf(0) }
     var brightness by remember { mutableFloatStateOf(0f) }
     var speed by remember { mutableFloatStateOf(0f) }
@@ -101,9 +106,7 @@ fun MainScreen(bleManager: BleManager) {
     var audioGain by remember { mutableFloatStateOf(0f) }
     var noiseFloor by remember { mutableFloatStateOf(0f) }
 
-    var colorR by remember { mutableFloatStateOf(0f) }
-    var colorG by remember { mutableFloatStateOf(0f) }
-    var colorB by remember { mutableFloatStateOf(0f) }
+    var editColors by remember { mutableStateOf(EditColors()) }
 
     var lastResponse by remember { mutableStateOf<ByteArray?>(null) }
     // จำนวนโหมดที่เฟิร์มแวร์มี (null = ยังไม่ทราบ)
@@ -120,6 +123,12 @@ fun MainScreen(bleManager: BleManager) {
     var selectedPixelIndex by remember { mutableIntStateOf(-1) }
     var isEraserActive by remember { mutableStateOf(false) }
 
+    // ภาพ Custom Pixel ที่บันทึกในอุปกรณ์ ต้องอ่านให้ครบก่อนส่งกลับ ไม่อย่างนั้นดวงที่ขาดจะถูกทับเป็นสีดำ
+    val pictureLoad = remember { PictureLoad() }
+    var isPictureLoaded by remember { mutableStateOf(false) }
+    var isPictureLoadFailed by remember { mutableStateOf(false) }
+    var pictureLoadRequest by remember { mutableIntStateOf(0) }
+
     var audioBrightMin by remember { mutableFloatStateOf(10f) } // ค่าเริ่มต้น 10%
     var audioBrightMax by remember { mutableFloatStateOf(100f) } // ค่าเริ่มต้น 100%
 
@@ -130,11 +139,27 @@ fun MainScreen(bleManager: BleManager) {
     var otaProgress by remember { mutableFloatStateOf(0f) }
     var otaStatus by remember { mutableStateOf("ยังไม่ได้เลือกไฟล์ firmware") }
     var isOtaRunning by remember { mutableStateOf(false) }
+    // ไฟล์ที่ไม่มีชื่อรุ่นของอุปกรณ์นี้ รอให้ผู้ใช้ยืนยัน
+    var unconfirmedFirmware by remember { mutableStateOf<ByteArray?>(null) }
     val scope = rememberCoroutineScope()
     var otaEtaText by remember { mutableStateOf("") }
     var otaStartMillis by remember { mutableLongStateOf(0L) }
 
+    // คำสั่งที่แก้ค่าในอุปกรณ์ใช้ได้เมื่อรู้ค่าปัจจุบันแล้ว และไม่ได้กำลังอัปเดตเฟิร์มแวร์
+    val isReady = isConnected && settingsLoaded && !isOtaRunning
+
+    // ถ้าจอดับหรือออกจากแอประหว่างอัปเดต การส่งไฟล์จะหยุด
+    DisposableEffect(isOtaRunning) {
+        val window = (context as android.app.Activity).window
+        if (isOtaRunning) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
+    BackHandler(enabled = isOtaRunning) {
+        Toast.makeText(context, "กำลังอัปเดตเฟิร์มแวร์ กรุณารอให้เสร็จก่อน", Toast.LENGTH_SHORT).show()
+    }
+
     fun beginScan() {
+        foundDevice = null
         if (startScanning(bleManager, context) { deviceName = it }) isScanning = true
     }
 
@@ -195,7 +220,16 @@ fun MainScreen(bleManager: BleManager) {
                 audioLevel = 0
                 ledCount = null
                 deviceModeCount = null
+                settingsLoaded = false
+                pictureLoad.reset()
+                isPictureLoaded = false
+                isPictureLoadFailed = false
+                // อุปกรณ์อาจถูกเปลี่ยน หรือ Bluetooth ปิดอยู่ ให้เริ่มจากสแกนใหม่
+                if (reason == DisconnectReason.CONNECT_FAILED || reason == DisconnectReason.TIMEOUT) foundDevice = null
             }
+        }
+        bleManager.onWriteFailed = {
+            Toast.makeText(context, "ส่งคำสั่งไม่สำเร็จ อุปกรณ์อาจยังใช้ค่าเดิม กรุณาลองใหม่", Toast.LENGTH_SHORT).show()
         }
         bleManager.onCharacteristicReceived = { data ->
             lastResponse = data // แปลงเป็นข้อความเฉพาะตอนที่แท็บสถานะแสดงอยู่
@@ -210,7 +244,8 @@ fun MainScreen(bleManager: BleManager) {
         }
         // 🔥 รับค่า Holding Register (Config) ตอนเชื่อมต่อ
         bleManager.onHoldingRegisterReceived = { startAddr, registers ->
-            if (startAddr == 0 && registers.size >= 18) {
+            // เฉพาะครั้งแรก คำตอบซ้ำที่มาช้าต้องไม่ทับค่าที่ผู้ใช้กำลังปรับ
+            if (startAddr == 0 && registers.size >= 18 && !settingsLoaded) {
                 // 1. อัปเดตค่าพื้นฐาน (Register 0-17)
                 selectedModeIndex = registers[1].coerceIn(LedMode.NAMES.indices)
                 speed = registers[2].toFloat()
@@ -221,27 +256,19 @@ fun MainScreen(bleManager: BleManager) {
                 audioBrightMax = registers[17].toFloat() // 🔥 อ่าน Max Brightness %
                 isAudioEnabled = (registers[0] and 0x02) != 0
 
-                if (selectedModeIndex == LedMode.STATIC2) {
-                    colorR = (registers[7] and 0xFF).toFloat()
-                    colorG = ((registers[8] shr 8) and 0xFF).toFloat()
-                    colorB = (registers[8] and 0xFF).toFloat()
-                } else if (selectedModeIndex != LedMode.CUSTOM_PIXELS) { // ไม่ทับสีถ้าเป็นโหมด Custom
-                    colorR = (registers[4] and 0xFF).toFloat()
-                    colorG = ((registers[5] shr 8) and 0xFF).toFloat()
-                    colorB = (registers[5] and 0xFF).toFloat()
-                }
+                editColors = editColors.loadedFrom(registers)
+                settingsLoaded = true
             } else if (startAddr >= 32) {
                 // 2. อัปเดตค่า Custom Pixel (Register 32+)
                 val pixelIndex = (startAddr - 32) / 2
                 for (i in 0 until registers.size - 1 step 2) {
                     val targetIndex = pixelIndex + (i / 2)
-                    if (targetIndex < pixelColors.size) {
-                        val r = (registers[i] and 0xFF).toFloat()
-                        val g = ((registers[i + 1] shr 8) and 0xFF).toFloat()
-                        val b = (registers[i + 1] and 0xFF).toFloat()
-                        pixelColors[targetIndex] = Color(r / 255f, g / 255f, b / 255f)
+                    // ดวงที่อ่านแล้วอาจถูกผู้ใช้แก้สีไปแล้ว ไม่ต้องทับ
+                    if (targetIndex < pixelColors.size && pictureLoad.markReceived(targetIndex)) {
+                        pixelColors[targetIndex] = LedColor.fromRegisters(registers[i], registers[i + 1]).toUi()
                     }
                 }
+                isPictureLoaded = pictureLoad.isComplete(pixelColors.size)
             }
         }
     }
@@ -258,7 +285,12 @@ fun MainScreen(bleManager: BleManager) {
 
     LaunchedEffect(isConnected) {
         if (isConnected) {
-            bleManager.queueReadHoldReg(0, 18)
+            launch {
+                while (!settingsLoaded) { // ถามซ้ำจนกว่าจะได้คำตอบ
+                    bleManager.queueReadHoldReg(0, 18)
+                    delay(1000.toDuration(DurationUnit.MILLISECONDS))
+                }
+            }
             loadLedCount()
             while (true) {
                 bleManager.pollStatus()
@@ -273,21 +305,26 @@ fun MainScreen(bleManager: BleManager) {
         while (pixelColors.size > count) pixelColors.removeAt(pixelColors.lastIndex)
         while (pixelColors.size < count) pixelColors.add(Color.Black)
         if (selectedPixelIndex >= count) selectedPixelIndex = -1
+        pictureLoad.shrinkTo(count)
+        isPictureLoaded = pictureLoad.isComplete(count)
     }
 
-    // 🔥 อ่านค่า Custom Pixel จาก ESP32 เมื่อโหมดเป็น Custom (13) และเชื่อมต่ออยู่
-    LaunchedEffect(selectedModeIndex, isConnected, ledCount) {
-        if (isConnected && selectedModeIndex == LedMode.CUSTOM_PIXELS) {
-            val totalPixels = ledCount ?: LedCount.LEGACY
-            val chunkPixels = 20
-
-            for (i in 0 until totalPixels step chunkPixels) {
-                val qty = minOf(chunkPixels, totalPixels - i)
-                val startAddr = LedProtocol.REG_CUSTOM_PIXELS + i * 2
-                bleManager.queueReadHoldReg(startAddr, qty * 2) // ใช้ queue
+    // 🔥 อ่านภาพ Custom Pixel จาก ESP32 เมื่อเปิดแท็บสีหรือเลือกโหมด Custom และขอซ้ำเฉพาะส่วนที่หาย
+    val needsPicture = isConnected && !isLedCountBusy && !isOtaRunning &&
+        (selectedTab == 1 || selectedModeIndex == LedMode.CUSTOM_PIXELS)
+    LaunchedEffect(needsPicture, pixelColors.size, pictureLoadRequest) {
+        if (!needsPicture) return@LaunchedEffect
+        isPictureLoadFailed = false
+        repeat(4) {
+            val missing = pictureLoad.missingBlocks(pixelColors.size)
+            if (missing.isEmpty()) return@LaunchedEffect
+            for (leds in missing) {
+                bleManager.queueReadHoldReg(LedProtocol.REG_CUSTOM_PIXELS + leds.first * 2, leds.count() * 2)
                 delay(150.toDuration(DurationUnit.MILLISECONDS))
             }
+            delay(500.toDuration(DurationUnit.MILLISECONDS)) // รอคำตอบสุดท้าย
         }
+        isPictureLoadFailed = !isPictureLoaded
     }
 
     fun applyLedCount(count: Int) {
@@ -309,6 +346,31 @@ fun MainScreen(bleManager: BleManager) {
         }
     }
 
+    suspend fun sendFirmware(bytes: ByteArray) {
+        otaStatus = "กำลังส่ง firmware (${bytes.size} bytes)..."
+        otaStartMillis = System.currentTimeMillis()
+        otaEtaText = "กำลังคำนวณเวลา..."
+        val result = bleManager.performOtaUpdate(bytes) { current, total ->
+            val p = current.toFloat() / total
+            otaProgress = p
+            val elapsed = System.currentTimeMillis() - otaStartMillis
+            otaEtaText = if (p > 0.02f) {
+                // เหลือเวลา ≈ elapsed * (1-p) / p
+                val secs = ((elapsed * (1f - p) / p) / 1000).toInt()
+                if (secs < 60) "เหลือเวลาโดยประมาณ ~$secs วินาที"
+                else "เหลือเวลาโดยประมาณ ~${secs / 60} นาที ${secs % 60} วินาที"
+            } else "กำลังคำนวณเวลา..."
+        }
+        otaEtaText = ""
+        otaStatus = when (result) {
+            OtaResult.SUCCESS ->
+                "✅ อัปเดตสำเร็จ อุปกรณ์กำลังรีสตาร์ท กรุณาเชื่อมต่อใหม่ และอย่าปิดไฟอุปกรณ์ภายใน 1 นาที"
+            OtaResult.MTU_TOO_SMALL ->
+                "❌ ยังไม่ได้เริ่มอัปเดต การเชื่อมต่อนี้ส่งข้อมูลได้ทีละน้อยเกินไป (MTU ${bleManager.mtu} ต้องมีอย่างน้อย ${LedProtocol.OTA_MIN_MTU}) ลองเชื่อมต่อใหม่ หรือใช้โทรศัพท์เครื่องอื่น"
+            OtaResult.FAILED -> "❌ อัปเดตไม่สำเร็จ กรุณาลองใหม่"
+        }
+    }
+
     fun startOta() {
         val uri = otaUri ?: return
         if (isOtaRunning) return
@@ -316,37 +378,57 @@ fun MainScreen(bleManager: BleManager) {
         otaProgress = 0f
         otaStatus = "กำลังอ่านไฟล์..."
         scope.launch {
-            val bytes = try {
-                withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) { // ไฟล์ถูกลบ หรือไม่มีสิทธิ์อ่านแล้ว
-                null
-            }
-            if (bytes == null || bytes.isEmpty()) {
-                otaStatus = "❌ ไม่สามารถอ่านไฟล์ได้"
+            try {
+                val bytes = try {
+                    withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) { // ไฟล์ถูกลบ หรือไม่มีสิทธิ์อ่านแล้ว
+                    null
+                }
+                if (bytes == null || bytes.isEmpty()) {
+                    otaStatus = "❌ ไม่สามารถอ่านไฟล์ได้"
+                } else if (withContext(Dispatchers.Default) { FirmwareFile.isForThisStrip(bytes) }) {
+                    sendFirmware(bytes)
+                } else {
+                    otaStatus = "รอการยืนยันไฟล์"
+                    unconfirmedFirmware = bytes
+                }
+            } finally {
                 isOtaRunning = false
-                return@launch
             }
-            otaStatus = "กำลังส่ง firmware (${bytes.size} bytes)..."
-            otaStartMillis = System.currentTimeMillis()
-            otaEtaText = "กำลังคำนวณเวลา..."
-            val success = bleManager.performOtaUpdate(bytes) { current, total ->
-                val p = current.toFloat() / total
-                otaProgress = p
-                val elapsed = System.currentTimeMillis() - otaStartMillis
-                otaEtaText = if (p > 0.02f) {
-                    // เหลือเวลา ≈ elapsed * (1-p) / p
-                    val secs = ((elapsed * (1f - p) / p) / 1000).toInt()
-                    if (secs < 60) "เหลือเวลาโดยประมาณ ~$secs วินาที"
-                    else "เหลือเวลาโดยประมาณ ~${secs / 60} นาที ${secs % 60} วินาที"
-                } else "กำลังคำนวณเวลา..."
-            }
-            isOtaRunning = false
-            otaEtaText = ""
-            otaStatus = if (success) "✅ อัปเดตสำเร็จ อุปกรณ์กำลังรีสตาร์ท กรุณาเชื่อมต่อใหม่"
-            else "❌ อัปเดตไม่สำเร็จ กรุณาลองใหม่"
         }
+    }
+
+    unconfirmedFirmware?.let { bytes ->
+        fun cancel() {
+            unconfirmedFirmware = null
+            otaStatus = "ยกเลิกแล้ว ยังไม่ได้ส่งไฟล์ไปยังอุปกรณ์"
+        }
+        AlertDialog(
+            onDismissRequest = { cancel() },
+            title = { Text("ไฟล์นี้อาจไม่ใช่ของไฟ LED นี้") },
+            text = {
+                Text(
+                    "ไม่พบชื่อรุ่น ${FirmwareFile.MODEL} ในไฟล์ $otaFileName " +
+                        "ถ้าติดตั้งเฟิร์มแวร์ผิดตัว อาจต้องเสียบสาย USB เพื่อแก้ไข ต้องการอัปเดตต่อหรือไม่"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    unconfirmedFirmware = null
+                    isOtaRunning = true
+                    scope.launch {
+                        try {
+                            sendFirmware(bytes)
+                        } finally {
+                            isOtaRunning = false
+                        }
+                    }
+                }) { Text("อัปเดตต่อ") }
+            },
+            dismissButton = { TextButton(onClick = { cancel() }) { Text("ยกเลิก") } }
+        )
     }
 
     Scaffold(
@@ -394,7 +476,7 @@ fun MainScreen(bleManager: BleManager) {
             when (selectedTab) {
                 0 -> ControlTabContent(
                     bleManager, context,
-                    connectionState,
+                    connectionState, isReady,
                     isScanning, { beginScan() },
                     foundDevice,
                     deviceName,
@@ -411,9 +493,10 @@ fun MainScreen(bleManager: BleManager) {
                     permissionLauncher
                 )
                 1 -> ColorTabContent(
-                    bleManager, context, isConnected, selectedModeIndex,
-                    colorR, colorG, colorB,
-                    { colorR = it }, { colorG = it }, { colorB = it },
+                    bleManager, context, isReady, selectedModeIndex, { selectedModeIndex = it },
+                    editColors.forMode(selectedModeIndex),
+                    { editColors = editColors.withColor(selectedModeIndex, it) },
+                    isPictureLoaded, isPictureLoadFailed, { pictureLoadRequest++ },
                     pixelColors, selectedPixelIndex, isEraserActive,
                     { selectedPixelIndex = it }, { isEraserActive = !isEraserActive }
                 )
@@ -439,7 +522,7 @@ fun MainScreen(bleManager: BleManager) {
 fun ControlTabContent(
     bleManager: BleManager,
     context: android.content.Context,
-    connectionState: ConnectionState,
+    connectionState: ConnectionState, isReady: Boolean,
     isScanning: Boolean, onStartScan: () -> Unit,
     foundDevice: BluetoothDevice?,
     deviceName: String,
@@ -456,6 +539,7 @@ fun ControlTabContent(
     permissionLauncher: androidx.activity.result.ActivityResultLauncher<Array<String>>
 ) {
     val isConnected = connectionState == ConnectionState.READY
+    val scope = rememberCoroutineScope()
     val isConnecting = connectionState == ConnectionState.CONNECTING || connectionState == ConnectionState.SETTING_UP
 
     Column(modifier = Modifier
@@ -476,7 +560,7 @@ fun ControlTabContent(
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = !isConnecting && !isScanning, // ระหว่างนี้ใช้ปุ่มยกเลิกด้านล่างแทน
+                    enabled = !isConnecting && !isScanning && !isOtaRunning, // ระหว่างนี้ใช้ปุ่มยกเลิกด้านล่างแทน
                     colors = ButtonDefaults.buttonColors(
                         containerColor = when {
                             isConnected -> MaterialTheme.colorScheme.error
@@ -502,9 +586,22 @@ fun ControlTabContent(
                     ) {
                         Text("ยกเลิก")
                     }
+                } else if (!isConnected && foundDevice != null) {
+                    OutlinedButton(
+                        onClick = { checkPermissionsAndRequest(context, permissionLauncher, onStartScan) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("สแกนใหม่")
+                    }
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(deviceName, style = MaterialTheme.typography.bodySmall)
+                if (isConnected && !isReady) {
+                    Text(
+                        if (isOtaRunning) "กำลังอัปเดตเฟิร์มแวร์ ใช้งานส่วนอื่นได้เมื่อเสร็จ" else "กำลังอ่านค่าจากอุปกรณ์...",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
             }
         }
 
@@ -522,15 +619,15 @@ fun ControlTabContent(
                 Text("โหมดแอนิเมชัน", style = MaterialTheme.typography.titleMedium)
                 Spacer(modifier = Modifier.height(8.dp))
                 var expanded by remember { mutableStateOf(false) }
-                ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = !expanded }) {
+                ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = !expanded && isReady }) {
                     OutlinedTextField(
-                        value = LedMode.name(selectedModeIndex), onValueChange = {}, readOnly = true, label = { Text("เลือกโหมด") },
+                        value = LedMode.name(selectedModeIndex), onValueChange = {}, readOnly = true, enabled = isReady, label = { Text("เลือกโหมด") },
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .menuAnchor(
                                 type = ExposedDropdownMenuAnchorType.PrimaryNotEditable,
-                                enabled = true
+                                enabled = isReady
                             )
                     )
                     ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
@@ -550,8 +647,8 @@ fun ControlTabContent(
                     Spacer(modifier = Modifier.height(8.dp))
                 }
                 Button(
-                    onClick = { if (isConnected) bleManager.queueWriteSingleReg(1, selectedModeIndex) },
-                    enabled = !isConnected || isSupported,
+                    onClick = { bleManager.queueWriteSingleReg(1, selectedModeIndex) },
+                    enabled = isReady && isSupported,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("ใช้โหมด")
@@ -562,8 +659,8 @@ fun ControlTabContent(
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text("ความสว่าง: ${(brightness.toInt() / 255f * 100f).toInt()}%", style = MaterialTheme.typography.titleMedium)
-                Slider(value = brightness, onValueChange = onBrightnessChange, valueRange = 0f..255f, steps = 254, modifier = Modifier.fillMaxWidth())
-                Button(onClick = { if (isConnected) bleManager.queueWriteSingleReg(6, brightness.toInt()) }, modifier = Modifier.fillMaxWidth()) {
+                Slider(value = brightness, onValueChange = onBrightnessChange, valueRange = 0f..255f, steps = 254, enabled = isReady, modifier = Modifier.fillMaxWidth())
+                Button(onClick = { bleManager.queueWriteSingleReg(6, brightness.toInt()) }, enabled = isReady, modifier = Modifier.fillMaxWidth()) {
                     Text("ตั้งค่าความสว่าง")
                 }
             }
@@ -572,8 +669,8 @@ fun ControlTabContent(
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text("ความเร็ว (เฟรม): ${speed.toInt()} ms", style = MaterialTheme.typography.titleMedium)
-                Slider(value = speed, onValueChange = onSpeedChange , valueRange = 5f..200f, steps = 195, modifier = Modifier.fillMaxWidth())
-                Button(onClick = { if (isConnected) bleManager.queueWriteSingleReg(2, speed.toInt()) }, modifier = Modifier.fillMaxWidth()) {
+                Slider(value = speed, onValueChange = onSpeedChange, valueRange = 5f..200f, steps = 195, enabled = isReady, modifier = Modifier.fillMaxWidth())
+                Button(onClick = { bleManager.queueWriteSingleReg(2, speed.toInt()) }, enabled = isReady, modifier = Modifier.fillMaxWidth()) {
                     Text("ตั้งค่าความเร็ว")
                 }
             }
@@ -584,26 +681,22 @@ fun ControlTabContent(
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Text("ตอบสนองต่อเสียง", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.weight(1f))
-                    Switch(checked = isAudioEnabled, onCheckedChange = {
+                    Switch(checked = isAudioEnabled, enabled = isReady, onCheckedChange = {
                         onAudioEnabledChange(it)
-                        if (isConnected) {
-                            bleManager.queueWriteBitMask(0, 1, if (it) 1 else 0)
-                            if (it) bleManager.queueWriteSingleReg(9, 0xFFFF) else bleManager.queueWriteSingleReg(9, 0x0000)
-                        }
+                        bleManager.queueWriteBitMask(0, 1, if (it) 1 else 0)
+                        bleManager.queueWriteSingleReg(9, if (it) 0xFFFF else 0x0000)
                     })
                 }
                 if (isAudioEnabled) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text("ความไวเสียง: ${audioGain.toInt()}%", style = MaterialTheme.typography.bodyMedium)
-                    Slider(value = audioGain, onValueChange = onAudioGainChange, valueRange = 0f..300f, steps = 300, modifier = Modifier.fillMaxWidth())
+                    Slider(value = audioGain, onValueChange = onAudioGainChange, valueRange = 0f..300f, steps = 300, enabled = isReady, modifier = Modifier.fillMaxWidth())
                     Text("เกณฑ์ตัดเสียงเงียบ: ${noiseFloor.toInt()}", style = MaterialTheme.typography.bodyMedium)
-                    Slider(value = noiseFloor, onValueChange = onNoiseFloorChange, valueRange = 0f..500f, steps = 500, modifier = Modifier.fillMaxWidth())
+                    Slider(value = noiseFloor, onValueChange = onNoiseFloorChange, valueRange = 0f..500f, steps = 500, enabled = isReady, modifier = Modifier.fillMaxWidth())
                     Button(onClick = {
-                        if (isConnected) {
-                            bleManager.queueWriteSingleReg(10, audioGain.toInt())
-                            bleManager.queueWriteSingleReg(11, noiseFloor.toInt())
-                        }
-                    }, modifier = Modifier.fillMaxWidth()) {
+                        bleManager.queueWriteSingleReg(10, audioGain.toInt())
+                        bleManager.queueWriteSingleReg(11, noiseFloor.toInt())
+                    }, enabled = isReady, modifier = Modifier.fillMaxWidth()) {
                         Text("ตั้งค่าเสียง")
                     }
                 }
@@ -620,6 +713,7 @@ fun ControlTabContent(
                     onValueChange = onAudioBrightMinChange,
                     valueRange = 0f..100f,
                     steps = 100,
+                    enabled = isReady,
                     modifier = Modifier.fillMaxWidth()
                 )
 
@@ -629,17 +723,18 @@ fun ControlTabContent(
                     onValueChange = onAudioBrightMaxChange,
                     valueRange = 0f..100f,
                     steps = 100,
+                    enabled = isReady,
                     modifier = Modifier.fillMaxWidth()
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
                 Button(onClick = {
-                    if (isConnected) {
-                        bleManager.queueWriteSingleReg(16, audioBrightMin.toInt())
-                        bleManager.queueWriteSingleReg(17, audioBrightMax.toInt())
-                        Toast.makeText(context, "ตั้งค่าช่วงความสว่างแล้ว", Toast.LENGTH_SHORT).show()
+                    scope.launch {
+                        val sent = bleManager.writeRegisters(16 to audioBrightMin.toInt(), 17 to audioBrightMax.toInt())
+                        val message = if (sent) "ตั้งค่าช่วงความสว่างแล้ว" else "ตั้งค่าไม่สำเร็จ กรุณาลองใหม่"
+                        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                     }
-                }, modifier = Modifier.fillMaxWidth()) {
+                }, enabled = isReady, modifier = Modifier.fillMaxWidth()) {
                     Text("ตั้งค่าช่วงความสว่าง")
                 }
             }
@@ -723,13 +818,15 @@ private fun LedCountEditor(ledCount: Int, enabled: Boolean, onApply: (Int) -> Un
 
 @Composable
 fun ColorTabContent(
-    bleManager: BleManager, context: android.content.Context, isConnected: Boolean, selectedModeIndex: Int,
-    colorR: Float, colorG: Float, colorB: Float,
-    onColorRChange: (Float) -> Unit, onColorGChange: (Float) -> Unit, onColorBChange: (Float) -> Unit,
+    bleManager: BleManager, context: android.content.Context, isReady: Boolean,
+    selectedModeIndex: Int, onSelectedModeChange: (Int) -> Unit,
+    color: LedColor, onColorChange: (LedColor) -> Unit,
+    isPictureLoaded: Boolean, isPictureLoadFailed: Boolean, onReloadPicture: () -> Unit,
     pixelColors: MutableList<Color>, selectedPixelIndex: Int, isEraserActive: Boolean,
     onPixelClick: (Int) -> Unit, onEraseToggle: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    var isSendingPicture by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier
         .fillMaxSize()
@@ -743,39 +840,38 @@ fun ColorTabContent(
                     .fillMaxWidth()
                     .height(40.dp)
                     .padding(4.dp), contentAlignment = Alignment.Center) {
-                    Surface(color = Color(colorR / 255f, colorG / 255f, colorB / 255f), shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxSize()) {}
-                    Text("R:${colorR.toInt()} G:${colorG.toInt()} B:${colorB.toInt()}", color = if ((colorR + colorG + colorB) > 382) Color.Black else Color.White)
+                    Surface(color = color.toUi(), shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxSize()) {}
+                    Text("R:${color.r} G:${color.g} B:${color.b}", color = if (color.r + color.g + color.b > 382) Color.Black else Color.White)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("R", color = Color.Red, modifier = Modifier.width(24.dp))
-                    Slider(value = colorR, onValueChange = onColorRChange, valueRange = 0f..255f, steps = 254, modifier = Modifier.weight(1f))
+                    Slider(value = color.r.toFloat(), onValueChange = { onColorChange(color.copy(r = it.roundToInt())) }, valueRange = 0f..255f, steps = 254, enabled = isReady, modifier = Modifier.weight(1f))
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("G", color = Color.Green, modifier = Modifier.width(24.dp))
-                    Slider(value = colorG, onValueChange = onColorGChange, valueRange = 0f..255f, steps = 254, modifier = Modifier.weight(1f))
+                    Slider(value = color.g.toFloat(), onValueChange = { onColorChange(color.copy(g = it.roundToInt())) }, valueRange = 0f..255f, steps = 254, enabled = isReady, modifier = Modifier.weight(1f))
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("B", color = Color.Blue, modifier = Modifier.width(24.dp))
-                    Slider(value = colorB, onValueChange = onColorBChange, valueRange = 0f..255f, steps = 254, modifier = Modifier.weight(1f))
+                    Slider(value = color.b.toFloat(), onValueChange = { onColorChange(color.copy(b = it.roundToInt())) }, valueRange = 0f..255f, steps = 254, enabled = isReady, modifier = Modifier.weight(1f))
                 }
                 Button(onClick = {
-                    if (isConnected && (selectedModeIndex == LedMode.STATIC1 || selectedModeIndex == LedMode.STATIC2)) {
+                    if (selectedModeIndex == LedMode.STATIC1 || selectedModeIndex == LedMode.STATIC2) {
                         scope.launch {
-                            val colorHigh = colorR.toInt()
-                            val colorLow = (colorG.toInt() shl 8) or colorB.toInt()
                             val regOffset = if (selectedModeIndex == LedMode.STATIC2) 7 else 4
 
-                            // ใช้ queue และลบ delay ทิ้งได้เลย เพราะ Queue Worker จะเว้นระยะ 100ms ให้เอง!
-                            bleManager.queueWriteSingleReg(1, selectedModeIndex)
-                            bleManager.queueWriteSingleReg(regOffset, colorHigh)
-                            bleManager.queueWriteSingleReg(regOffset + 1, colorLow)
-
-                            Toast.makeText(context, "ตั้งค่าสีแล้ว!", Toast.LENGTH_SHORT).show()
+                            val sent = bleManager.writeRegisters(
+                                1 to selectedModeIndex,
+                                regOffset to color.highRegister,
+                                regOffset + 1 to color.lowRegister
+                            )
+                            val message = if (sent) "ตั้งค่าสีแล้ว!" else "ตั้งค่าสีไม่สำเร็จ กรุณาลองใหม่"
+                            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                         }
                     } else {
                         Toast.makeText(context, "กรุณาเลือกโหมด Static 1 หรือ 2 ก่อน", Toast.LENGTH_SHORT).show()
                     }
-                }, modifier = Modifier.fillMaxWidth()) {
+                }, enabled = isReady, modifier = Modifier.fillMaxWidth()) {
                     Text("ใช้สี (Static)")
                 }
             }
@@ -786,8 +882,11 @@ fun ColorTabContent(
                 Text("กำหนดสีเอง (Custom Pixel)", style = MaterialTheme.typography.titleMedium)
                 Spacer(modifier = Modifier.height(8.dp))
                 Button(
-                    onClick = { if (isConnected) bleManager.queueWriteSingleReg(1, LedMode.CUSTOM_PIXELS) },
-                    modifier = Modifier.fillMaxWidth(), enabled = isConnected
+                    onClick = {
+                        onSelectedModeChange(LedMode.CUSTOM_PIXELS)
+                        bleManager.queueWriteSingleReg(1, LedMode.CUSTOM_PIXELS)
+                    },
+                    modifier = Modifier.fillMaxWidth(), enabled = isReady
                 ) {
                     Text("ใช้งานโหมด Custom Pixel")
                 }
@@ -798,7 +897,7 @@ fun ColorTabContent(
                     .fillMaxWidth()
                     .height(40.dp)
                     .padding(4.dp), contentAlignment = Alignment.Center) {
-                    Surface(color = Color(colorR / 255f, colorG / 255f, colorB / 255f), shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxSize()) {}
+                    Surface(color = color.toUi(), shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxSize()) {}
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -835,12 +934,11 @@ fun ColorTabContent(
                                     color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
                                     shape = CircleShape
                                 )
-                                .clickable {
+                                .clickable(enabled = isReady && isPictureLoaded) {
                                     if (isEraserActive) {
                                         pixelColors[index] = Color.Black
                                     } else {
-                                        pixelColors[index] =
-                                            Color(colorR / 255f, colorG / 255f, colorB / 255f)
+                                        pixelColors[index] = color.toUi()
                                     }
                                     onPixelClick(index)
                                 }
@@ -849,15 +947,29 @@ fun ColorTabContent(
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))
+                if (isReady && !isPictureLoaded) {
+                    if (isPictureLoadFailed) {
+                        Text(
+                            "อ่านภาพเดิมจากอุปกรณ์ไม่ครบ จึงยังแก้สีหรือส่งไม่ได้",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        TextButton(onClick = onReloadPicture) { Text("อ่านภาพอีกครั้ง") }
+                    } else {
+                        Text("กำลังอ่านภาพเดิมจากอุปกรณ์...", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
                 Button(
                     onClick = {
-                        if (isConnected) {
-                            val queued = bleManager.sendCustomPixels(0, pixelColors)
-                            val message = if (queued) "ส่งค่าสีทั้งหมดแล้ว!" else "ส่งไม่ครบ กรุณาลองใหม่"
+                        isSendingPicture = true
+                        scope.launch {
+                            val sent = bleManager.sendCustomPixels(pixelColors.toList())
+                            isSendingPicture = false
+                            val message = if (sent) "ส่งค่าสีทั้งหมดแล้ว!" else "ส่งไม่ครบ กรุณาลองใหม่"
                             Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                         }
                     },
-                    modifier = Modifier.fillMaxWidth(), enabled = isConnected
+                    modifier = Modifier.fillMaxWidth(), enabled = isReady && isPictureLoaded && !isSendingPicture
                 ) {
                     Text("ส่งค่าสีทั้งหมดไปยัง LED")
                 }
@@ -903,6 +1015,8 @@ fun StatusTabContent(audioLevel: Int, uptime: Long, activeMode: Int, lastRespons
     }
 }
 
+private fun LedColor.toUi() = Color(r, g, b)
+
 private fun checkPermissionsAndRequest(
     context: android.content.Context,
     permissionLauncher: androidx.activity.result.ActivityResultLauncher<Array<String>>,
@@ -919,8 +1033,8 @@ private fun checkPermissionsAndRequest(
 
 private fun disconnectMessage(reason: DisconnectReason?) = when (reason) {
     DisconnectReason.LINK_LOST -> "การเชื่อมต่อหลุด กดเชื่อมต่อเพื่อลองใหม่"
-    DisconnectReason.CONNECT_FAILED -> "เชื่อมต่อไม่สำเร็จ กดเชื่อมต่อเพื่อลองใหม่"
-    DisconnectReason.TIMEOUT -> "อุปกรณ์ไม่ตอบสนอง กดเชื่อมต่อเพื่อลองใหม่"
+    DisconnectReason.CONNECT_FAILED -> "เชื่อมต่อไม่สำเร็จ กดสแกนเพื่อลองใหม่"
+    DisconnectReason.TIMEOUT -> "อุปกรณ์ไม่ตอบสนอง กดสแกนเพื่อลองใหม่"
     DisconnectReason.SETUP_FAILED -> "เตรียมการเชื่อมต่อไม่สำเร็จ กดเชื่อมต่อเพื่อลองใหม่"
     DisconnectReason.USER, null -> "ยกเลิกการเชื่อมต่อ"
 }

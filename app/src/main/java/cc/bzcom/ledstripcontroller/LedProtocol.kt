@@ -21,6 +21,15 @@ object LedProtocol {
     const val INPUT_POLL_COUNT = 8
     const val INPUT_MODE_COUNT = 6
 
+    /** Firmware bytes per OTA chunk. */
+    const val OTA_CHUNK_BYTES = 236
+
+    /**
+     * Smallest MTU a chunk fits: length, id, function and CRC take 5 bytes, the write itself 3.
+     * Android cuts off longer writes without a word.
+     */
+    const val OTA_MIN_MTU = OTA_CHUNK_BYTES + 5 + 3
+
     const val REG_LED_COUNT = 18
     const val REG_CUSTOM_PIXELS = 32
 
