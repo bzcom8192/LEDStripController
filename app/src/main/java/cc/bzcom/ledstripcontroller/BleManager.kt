@@ -1,34 +1,45 @@
 package cc.bzcom.ledstripcontroller
 
 import android.annotation.SuppressLint
-import android.bluetooth.*
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.content.Context
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.compose.ui.graphics.Color
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.ByteArrayOutputStream
 import java.util.UUID
-import kotlin.time.DurationUnit
-import kotlin.time.toDuration
 
-// 🔥 1. กำหนดรูปแบบคำสั่ง BLE ทั้งหมด
-sealed class BleCommand {
-    data class WriteSingle(val addr: Int, val value: Int) : BleCommand()
-    data class WriteMulti(val addr: Int, val values: IntArray) : BleCommand()
-    data class WriteBitMask(val addr: Int, val bitPos: Int, val bitVal: Int) : BleCommand()
-    data class ReadHold(val addr: Int, val qty: Int) : BleCommand()
-    data class ReadInput(val addr: Int, val qty: Int) : BleCommand()
-}
+/** Why a connection (or connection attempt) ended. */
+enum class DisconnectReason { USER, LINK_LOST, CONNECT_FAILED, TIMEOUT, SETUP_FAILED }
 
+enum class ScanEnd { FOUND, STOPPED, TIMEOUT, FAILED }
+
+/**
+ * All state in this class is confined to the main thread: GATT and scan callbacks are posted to
+ * it, and the command worker runs on it. Call the public API from the main thread.
+ */
 @SuppressLint("MissingPermission")
 class BleManager(private val context: Context) {
 
@@ -39,546 +50,433 @@ class BleManager(private val context: Context) {
         private val NOTIFY_UUID = UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e")
         private val CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         private const val DEVICE_NAME = "LED-Strip-01"
-        private const val DEVICE_ID = 1
+
+        private const val SCAN_TIMEOUT_MS = 20_000L
+        private const val CONNECT_TIMEOUT_MS = 15_000L
+        private const val SETUP_TIMEOUT_MS = 10_000L
+        private const val WRITE_TIMEOUT_MS = 5_000L
+        private const val LED_COUNT_TIMEOUT_MS = 3_000L
+        private const val WRITE_ATTEMPTS = 20
+        private const val WRITE_RETRY_MS = 20L
+        private const val MAX_REJECTED_WRITES = 5
     }
 
-    private var bluetoothAdapter: BluetoothAdapter? = null
-    private var bluetoothLeScanner: BluetoothLeScanner? = null
-    private var gatt: BluetoothGatt? = null
-    private var writeCharacteristic: BluetoothGattCharacteristic? = null
-    private var notifyCharacteristic: BluetoothGattCharacteristic? = null
+    private val bluetoothManager =
+        context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    var isConnected = false; private set
-    var isServicesReady = false; private set
-    var isScanning = false
-    var isConnecting = false
+    private val tracker = ConnectionTracker()
+    private var session: GattSession? = null
+    private var timeoutJob: Job? = null
+
+    private var activeScanner: BluetoothLeScanner? = null
+    private var scanTimeoutJob: Job? = null
+
+    val connectionState: ConnectionState get() = tracker.state
+    val isConnected: Boolean get() = tracker.state == ConnectionState.READY
+    val isScanning: Boolean get() = activeScanner != null
+    var isOtaRunning = false; private set
 
     var onDeviceFound: ((BluetoothDevice) -> Unit)? = null
-    var onConnectionStateChange: ((Boolean) -> Unit)? = null
+    var onScanEnded: ((ScanEnd) -> Unit)? = null
+    /** The reason is only set when the state becomes IDLE. */
+    var onConnectionStateChange: ((ConnectionState, DisconnectReason?) -> Unit)? = null
     var onCharacteristicReceived: ((ByteArray) -> Unit)? = null
     var onInputRegisterReceived: ((IntArray) -> Unit)? = null
     var onHoldingRegisterReceived: ((Int, IntArray) -> Unit)? = null
 
-    private val rxBuffer = ByteArrayOutputStream()
-    // 🔥 ตัวแปรสำหรับรอ Callback การเขียน
+    private val rxFrames = FrameAssembler()
     private var writeDeferred: CompletableDeferred<Boolean>? = null
-    private var pendingReadStartAddr: Int = -1
-
-    var isOtaRunning = false; private set
     private var otaAckDeferred: CompletableDeferred<Int>? = null
+    private var ledCountDeferred: CompletableDeferred<Int?>? = null
+    private var rejectedWrites = 0
 
-    // 🔥 2. Centralized Queue (Channel) รองรับคำสั่งค้างได้ 64 คำสั่ง (Backpressure)
-    private val commandChannel = Channel<BleCommand>(capacity = 64)
-
-    private val scanCallback = object : ScanCallback() {
-        override fun onScanResult(callbackType: Int, result: ScanResult) {
-            if (result.device.name == DEVICE_NAME) {
-                onDeviceFound?.invoke(result.device)
-                stopScan()
-            }
-        }
-        override fun onScanFailed(errorCode: Int) {
-            Log.e(TAG, "Scan failed: $errorCode")
-        }
-    }
+    // Queue กลาง: ส่งทีละเฟรม และรอ callback ก่อนส่งเฟรมถัดไป
+    private val commandChannel = Channel<ByteArray>(capacity = 64)
 
     init {
-        val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        bluetoothAdapter = bluetoothManager.adapter
-        bluetoothLeScanner = bluetoothAdapter?.bluetoothLeScanner
-
-        // 🔥 3. เริ่ม Queue Worker ในพื้นหลัง ทำงานตลอดอายุของ Object
-        CoroutineScope(Dispatchers.IO).launch {
-            processCommandQueue()
-        }
+        scope.launch { processCommandQueue() }
     }
 
-    private suspend fun processCommandQueue() {
-        for (command in commandChannel) {
-            var success: Boolean = false
-
-            when (command) {
-                is BleCommand.WriteSingle -> success = sendWriteSingleRegDirect(command.addr, command.value)
-                is BleCommand.WriteMulti -> success = sendWriteMultiRegDirect(command.addr, command.values)
-                is BleCommand.WriteBitMask -> success = sendWriteBitMaskDirect(command.addr, command.bitPos, command.bitVal)
-                is BleCommand.ReadHold -> {
-                    pendingReadStartAddr = command.addr
-                    success = sendReadHoldRegDirect(command.addr, command.qty)
+    // --- Scan ---
+    private val scanCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            mainHandler.post {
+                if (isScanning && result.device.name == DEVICE_NAME) {
+                    endScan(ScanEnd.FOUND)
+                    onDeviceFound?.invoke(result.device)
                 }
-                is BleCommand.ReadInput -> success = sendReadInputRegDirect(command.addr, command.qty)
             }
+        }
 
-            if (success) {
-                // 🔥 รอแค่ 50ms ก็พอ! เพราะเรารอ Callback การส่งเสร็จไปแล้ว
-                // 50ms นี้มีไว้เพื่อให้ ESP32 มีเวลาประกอบ Fragment และตอบกลับ (Response) ก่อนที่คำสั่งถัดไปจะมาถึง
-                delay(50.toDuration(DurationUnit.MILLISECONDS))
-            } else {
-                Log.e(TAG, "Command failed, skipping delay to prevent queue stall")
-            }
+        override fun onScanFailed(errorCode: Int) {
+            Log.e(TAG, "Scan failed: $errorCode")
+            mainHandler.post { endScan(ScanEnd.FAILED) }
         }
     }
 
-    // --- Public API: โยนคำสั่งเข้า Queue (Non-blocking) ---
-    fun queueWriteSingleReg(address: Int, value: Int) {
-        commandChannel.trySend(BleCommand.WriteSingle(address, value))
-    }
-
-    fun queueWriteMultiReg(startAddr: Int, values: IntArray) {
-        commandChannel.trySend(BleCommand.WriteMulti(startAddr, values))
-    }
-
-    fun queueWriteBitMask(address: Int, bitPos: Int, bitVal: Int) {
-        commandChannel.trySend(BleCommand.WriteBitMask(address, bitPos, bitVal))
-    }
-
-    fun queueReadHoldReg(startAddr: Int, quantity: Int) {
-        commandChannel.trySend(BleCommand.ReadHold(startAddr, quantity))
-    }
-
-    fun queueReadInputReg(startAddr: Int, quantity: Int) {
-        commandChannel.trySend(BleCommand.ReadInput(startAddr, quantity))
-    }
-
-    private suspend fun sendWriteSingleRegDirect(address: Int, value: Int): Boolean {
-        val char = writeCharacteristic ?: return false
-        if (!isConnected) return false
-
-        writeDeferred = CompletableDeferred()
-        char.value = buildFrame(0x06, address, value)
-        gatt?.writeCharacteristic(char)
-
-        return writeDeferred?.await() ?: false // 🔥 รอจนกว่า Callback จะตอบกลับ
-    }
-
-    private suspend fun sendWriteBitMaskDirect(address: Int, bitPos: Int, bitVal: Int): Boolean {
-        val char = writeCharacteristic ?: return false
-        if (!isConnected) return false
-
-        val frame = ByteArray(8)
-        frame[0] = DEVICE_ID.toByte()
-        frame[1] = 0x33.toByte()
-        frame[2] = (address shr 8 and 0xFF).toByte()
-        frame[3] = (address and 0xFF).toByte()
-        frame[4] = bitPos.toByte()
-        frame[5] = bitVal.toByte()
-        val crc = calculateCRC16(frame)
-        val fullFrame = ByteArray(frame.size + 3)
-        fullFrame[0] = (frame.size + 2).toByte()
-        System.arraycopy(frame, 0, fullFrame, 1, frame.size)
-        fullFrame[frame.size + 1] = (crc shr 8 and 0xFF).toByte()
-        fullFrame[frame.size + 2] = (crc and 0xFF).toByte()
-
-        writeDeferred = CompletableDeferred()
-        char.value = fullFrame
-        gatt?.writeCharacteristic(char)
-
-        return writeDeferred?.await() ?: false
-    }
-
-    private suspend fun sendWriteMultiRegDirect(startAddr: Int, values: IntArray): Boolean {
-        val char = writeCharacteristic ?: return false
-        if (!isConnected) return false
-
-        val qty = values.size
-        val byteCount = qty * 2
-
-        // โครงสร้าง Payload สำหรับ Modbus 0x10:
-        // ID(1) + Func(1) + StartAddr(2) + Qty(2) + ByteCount(1) + Data(N)
-        val payloadSize = 1 + 1 + 2 + 2 + 1 + byteCount
-        val payload = ByteArray(payloadSize)
-
-        var idx = 0
-        payload[idx++] = DEVICE_ID.toByte()       // 0: ID
-        payload[idx++] = 0x10.toByte()            // 1: Function Code (Write Multi Reg)
-
-        payload[idx++] = (startAddr shr 8 and 0xFF).toByte() // 2: Start Addr High
-        payload[idx++] = (startAddr and 0xFF).toByte()       // 3: Start Addr Low
-
-        payload[idx++] = (qty shr 8 and 0xFF).toByte()       // 4: Quantity High
-        payload[idx++] = (qty and 0xFF).toByte()             // 5: Quantity Low
-
-        payload[idx++] = byteCount.toByte()                  // 6: Byte Count
-
-        // ใส่ข้อมูลสี
-        for (i in values.indices) {
-            payload[idx++] = (values[i] shr 8 and 0xFF).toByte() // High Byte
-            payload[idx++] = (values[i] and 0xFF).toByte()       // Low Byte
-        }
-
-        // คำนวณ CRC จาก Payload ทั้งหมด
-        val crc = calculateCRC16(payload)
-
-        // สร้างเฟรมสุดท้าย: Length(1) + Payload(N) + CRC(2)
-        val fullFrame = ByteArray(payloadSize + 1 + 2)
-        fullFrame[0] = (payloadSize + 2).toByte() // Length Byte
-        System.arraycopy(payload, 0, fullFrame, 1, payloadSize)
-        fullFrame[payloadSize + 1] = (crc shr 8 and 0xFF).toByte()
-        fullFrame[payloadSize + 2] = (crc and 0xFF).toByte()
-
-        writeDeferred = CompletableDeferred()
-        char.value = fullFrame
-        gatt?.writeCharacteristic(char)
-
-        // Debug: พิมพ์เฉพาะ 10 byte แรกเพื่อดูโครงสร้าง
-//        val debugBytes = fullFrame.copyOf(minOf(10, fullFrame.size))
-//        Log.d(TAG, "Send Multi Frame: ${debugBytes.joinToString(" ") { "%02X".format(it) }}")
-
-        return writeDeferred?.await() ?: false
-    }
-
-    private suspend fun sendReadInputRegDirect(startAddr: Int, quantity: Int): Boolean {
-        val char = writeCharacteristic ?: return false
-        if (!isConnected) return false
-
-        writeDeferred = CompletableDeferred()
-        char.value = buildFrame(0x04, startAddr, quantity)
-        gatt?.writeCharacteristic(char)
-
-        return writeDeferred?.await() ?: false
-    }
-
-    private suspend fun sendReadHoldRegDirect(startAddr: Int, quantity: Int): Boolean {
-        val char = writeCharacteristic ?: return false
-        if (!isConnected) return false
-
-        writeDeferred = CompletableDeferred()
-        char.value = buildFrame(0x03, startAddr, quantity)
-        gatt?.writeCharacteristic(char)
-
-        return writeDeferred?.await() ?: false
-    }
-
-    // --- Utility & Setup ---
-    fun startScan() {
-        bluetoothLeScanner?.startScan(scanCallback)
-        isScanning = true
-    }
-
-    fun stopScan() {
-        bluetoothLeScanner?.stopScan(scanCallback)
-        isScanning = false
-    }
-
-    fun connect(device: BluetoothDevice) {
-        gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
-        isScanning = false
-        isConnecting = true
-    }
-
-    private fun cleanup() {
-        gatt?.close()
-        gatt = null
-        isConnected = false
-        isServicesReady = false
-        isConnecting = false
-        isScanning = false
-        rxBuffer.reset()
-        writeDeferred?.complete(false) // ยกเลิกคำสั่งที่กำลังรออยู่
-        writeDeferred = null
-
-        // พยายามหยุด Scan ทุกกรณีเพื่อป้องกัน State ค้าง
+    /** False if Bluetooth is off or the scan could not be started. */
+    fun startScan(): Boolean {
+        if (isScanning) return true
+        // Looked up every time: it is null while Bluetooth is off.
+        val scanner = bluetoothManager.adapter?.bluetoothLeScanner ?: return false
         try {
-            bluetoothLeScanner?.stopScan(scanCallback)
-        } catch (e: Exception) {
-            Log.e(TAG, "Error stopping scan during cleanup", e)
+            scanner.startScan(scanCallback)
+        } catch (e: RuntimeException) { // SecurityException / IllegalStateException (BT turned off)
+            Log.e(TAG, "startScan failed", e)
+            return false
         }
+        activeScanner = scanner
+        scanTimeoutJob = scope.launch {
+            delay(SCAN_TIMEOUT_MS)
+            endScan(ScanEnd.TIMEOUT)
+        }
+        return true
     }
 
+    fun stopScan() = endScan(ScanEnd.STOPPED)
+
+    private fun endScan(result: ScanEnd) {
+        val scanner = activeScanner ?: return
+        activeScanner = null
+        try {
+            scanner.stopScan(scanCallback)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "stopScan failed", e)
+        }
+        onScanEnded?.invoke(result)
+        scanTimeoutJob?.cancel()
+        scanTimeoutJob = null
+    }
+
+    // --- Connection lifecycle ---
+
+    /** Starts a fresh attempt. Ignored while another attempt or connection is active. */
+    fun connect(device: BluetoothDevice): Boolean {
+        val token = tracker.begin() ?: return false
+        stopScan()
+        val newSession = GattSession(token)
+        session = newSession
+        rejectedWrites = 0
+        onConnectionStateChange?.invoke(ConnectionState.CONNECTING, null)
+        startTimeout(newSession, CONNECT_TIMEOUT_MS)
+
+        val gatt = try {
+            device.connectGatt(context, false, newSession, BluetoothDevice.TRANSPORT_LE)
+        } catch (e: RuntimeException) {
+            Log.e(TAG, "connectGatt failed", e)
+            null
+        }
+        newSession.gatt = gatt
+        if (gatt == null) endSession(newSession, DisconnectReason.CONNECT_FAILED)
+        return gatt != null
+    }
+
+    /** Disconnects, or cancels the attempt in progress. */
     fun disconnect() {
-        cleanup()
-        onConnectionStateChange?.invoke(false)
+        session?.let { endSession(it, DisconnectReason.USER) }
     }
 
-    private fun calculateCRC16(data: ByteArray): Int {
-        var crc = 0xFFFF
-        for (byte in data) {
-            crc = crc xor (byte.toInt() and 0xFF)
-            for (j in 0 until 8) {
-                crc = if (crc and 0x0001 != 0) (crc shr 1) xor 0xA001 else (crc shr 1)
+    /** Releases everything. The instance cannot be used afterwards. */
+    fun close() {
+        onDeviceFound = null
+        onScanEnded = null
+        onConnectionStateChange = null
+        onCharacteristicReceived = null
+        onInputRegisterReceived = null
+        onHoldingRegisterReceived = null
+        stopScan()
+        disconnect()
+        scope.cancel()
+    }
+
+    private fun startTimeout(target: GattSession, millis: Long) {
+        timeoutJob?.cancel()
+        timeoutJob = scope.launch {
+            delay(millis)
+            Log.w(TAG, "Timed out in state ${tracker.state}")
+            endSession(target, DisconnectReason.TIMEOUT)
+        }
+    }
+
+    /** The only way back to IDLE. Every failure and disconnect path ends here. */
+    private fun endSession(ended: GattSession, reason: DisconnectReason) {
+        if (!tracker.finish(ended.token)) return
+        Log.d(TAG, "Connection ended: $reason")
+        session = null
+
+        ended.gatt?.let { gatt ->
+            try {
+                gatt.disconnect()
+                gatt.close()
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "GATT close failed", e)
             }
         }
-        return ((crc and 0xFF) shl 8) or ((crc shr 8) and 0xFF)
+        ended.gatt = null
+        ended.writeCharacteristic = null
+
+        rxFrames.reset()
+        while (commandChannel.tryReceive().isSuccess) { /* drop commands meant for the old link */ }
+        writeDeferred?.complete(false)
+        otaAckDeferred?.complete(-1)
+        ledCountDeferred?.complete(null)
+
+        onConnectionStateChange?.invoke(ConnectionState.IDLE, reason)
+        // Last, because this may be running inside the timeout job itself.
+        timeoutJob?.cancel()
+        timeoutJob = null
     }
 
-    private fun buildFrame(func: Int, vararg params: Int): ByteArray {
-        val frame = ByteArray(2 + params.size * 2)
-        frame[0] = DEVICE_ID.toByte()
-        frame[1] = func.toByte()
-        for (i in params.indices) {
-            frame[2 + i * 2] = (params[i] shr 8 and 0xFF).toByte()
-            frame[3 + i * 2] = (params[i] and 0xFF).toByte()
+    /** Callbacks of one connection attempt. Ignored as soon as the attempt is over. */
+    private inner class GattSession(val token: Int) : BluetoothGattCallback() {
+        var gatt: BluetoothGatt? = null
+        var writeCharacteristic: BluetoothGattCharacteristic? = null
+        private var mtuRequested = false
+        private var notifyRequested = false
+
+        private fun onMain(block: () -> Unit) {
+            mainHandler.post { if (tracker.isCurrent(token)) block() }
         }
-        val crc = calculateCRC16(frame)
-        val fullFrame = ByteArray(frame.size + 3)
-        fullFrame[0] = (frame.size + 2).toByte()
-        System.arraycopy(frame, 0, fullFrame, 1, frame.size)
-        fullFrame[frame.size + 1] = (crc shr 8 and 0xFF).toByte()
-        fullFrame[frame.size + 2] = (crc and 0xFF).toByte()
-        return fullFrame
-    }
 
-    @Suppress("DEPRECATION")
-    private fun writeDescriptor(descriptor: BluetoothGattDescriptor, value: ByteArray) {
-        descriptor.value = value
-        gatt?.writeDescriptor(descriptor)
-    }
-
-    // 🔥 6. ฟังก์ชันส่ง Custom Pixel ที่ใช้ Queue อย่างถูกต้อง
-    fun sendCustomPixels(startLed: Int, colors: List<Color>) {
-        if (!isConnected || writeCharacteristic == null) return
-
-        CoroutineScope(Dispatchers.IO).launch {
-            val chunkSize = 40 // ส่งทีละ 40 ดวง
-
-            // 🔥 สำคัญ: วนลูปตามขนาดของ colors ที่ส่งมาจริงๆ
-            for (i in colors.indices step chunkSize) {
-                val end = minOf(i + chunkSize, colors.size)
-                val chunk = colors.subList(i, end)
-
-                val registers = IntArray(chunk.size * 2)
-
-                // 🔥 ใช้ withIndex เพื่อความชัวร์เรื่องตำแหน่ง j
-                for ((j, color) in chunk.withIndex()) {
-                    val r = (color.red * 255).toInt()
-                    val g = (color.green * 255).toInt()
-                    val b = (color.blue * 255).toInt()
-
-                    val regIndex = j * 2
-
-                    // โครงสร้าง: Reg คู่เก็บ R, Reg คี่เก็บ G(บน) B(ล่าง)
-                    registers[regIndex] = r and 0xFF
-                    registers[regIndex + 1] = (g shl 8) or (b and 0xFF)
+        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) = onMain {
+            when {
+                newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS -> {
+                    Log.w(TAG, "Disconnected, status=$status")
+                    val connecting = tracker.state == ConnectionState.CONNECTING
+                    endSession(this, if (connecting) DisconnectReason.CONNECT_FAILED else DisconnectReason.LINK_LOST)
                 }
-
-                // 🔥 คำนวณ Address เป้าหมายให้ถูกต้อง
-                // startLed คือ 0, i คือตำแหน่งเริ่มของก้อนปัจจุบัน
-                val targetAddr = 32 + (startLed + i) * 2
-
-//                Log.d(TAG, "targetAddr: $targetAddr, ${registers.contentToString()}")
-
-                queueWriteMultiReg(targetAddr, registers)
-            }
-//            Log.d(TAG, "✅ Custom Pixels queued successfully")
-        }
-    }
-
-    private fun buildOtaStartFrame(size: Int): ByteArray {
-        val frame = ByteArray(8)
-        frame[0] = DEVICE_ID.toByte()
-        frame[1] = 0x80.toByte() // OTA_START
-        frame[2] = (size shr 24 and 0xFF).toByte()
-        frame[3] = (size shr 16 and 0xFF).toByte()
-        frame[4] = (size shr 8 and 0xFF).toByte()
-        frame[5] = (size and 0xFF).toByte()
-        val crc = calculateCRC16(frame)
-        val fullFrame = ByteArray(frame.size + 3)
-        fullFrame[0] = (frame.size + 2).toByte()
-        System.arraycopy(frame, 0, fullFrame, 1, frame.size)
-        fullFrame[frame.size + 1] = (crc shr 8 and 0xFF).toByte()
-        fullFrame[frame.size + 2] = (crc and 0xFF).toByte()
-        return fullFrame
-    }
-
-    private fun buildOtaDataFrame(data: ByteArray): ByteArray {
-        val frame = ByteArray(2 + data.size)
-        frame[0] = DEVICE_ID.toByte()
-        frame[1] = 0x81.toByte() // OTA_DATA
-        System.arraycopy(data, 0, frame, 2, data.size)
-        val crc = calculateCRC16(frame)
-        val fullFrame = ByteArray(frame.size + 3)
-        fullFrame[0] = (frame.size + 2).toByte()
-        System.arraycopy(frame, 0, fullFrame, 1, frame.size)
-        fullFrame[frame.size + 1] = (crc shr 8 and 0xFF).toByte()
-        fullFrame[frame.size + 2] = (crc and 0xFF).toByte()
-        return fullFrame
-    }
-
-    private fun buildOtaEndFrame(): ByteArray {
-        val frame = ByteArray(2)
-        frame[0] = DEVICE_ID.toByte()
-        frame[1] = 0x82.toByte() // OTA_END
-        val crc = calculateCRC16(frame)
-        val fullFrame = ByteArray(frame.size + 3)
-        fullFrame[0] = (frame.size + 2).toByte()
-        System.arraycopy(frame, 0, fullFrame, 1, frame.size)
-        fullFrame[frame.size + 1] = (crc shr 8 and 0xFF).toByte()
-        fullFrame[frame.size + 2] = (crc and 0xFF).toByte()
-        return fullFrame
-    }
-
-    // 🔥 ฟังก์ชันหลักสำหรับส่ง OTA (ใช้ Coroutine)
-    suspend fun performOtaUpdate(firmware: ByteArray, onProgress: (Int, Int) -> Unit): Boolean {
-        if (!isConnected || writeCharacteristic == null) return false
-        isOtaRunning = true
-
-        val char = writeCharacteristic!!
-        char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        val chunkSize = 236
-        var success = false
-
-        try {
-            // 1. OTA_START
-            otaAckDeferred = CompletableDeferred()
-            char.value = buildOtaStartFrame(firmware.size)
-            gatt?.writeCharacteristic(char)
-
-            val startAck = withTimeoutOrNull(5000) { otaAckDeferred?.await() }
-            if (startAck != ((0x80 shl 8) or 0x01)) {
-                Log.e(TAG, "OTA_START failed or timeout. Ack: $startAck")
-                return false
-            }
-
-            // 2. OTA_DATA (Fire-and-forget)
-            val totalChunks = (firmware.size + chunkSize - 1) / chunkSize
-            for (i in 0 until totalChunks) {
-                if (!isConnected) break
-
-                val start = i * chunkSize
-                val end = minOf(start + chunkSize, firmware.size)
-                val chunk = firmware.copyOfRange(start, end)
-
-                char.value = buildOtaDataFrame(chunk)
-                gatt?.writeCharacteristic(char)
-
-                onProgress(i + 1, totalChunks)
-
-                if ((i + 1) % 400 == 0) delay(100) else delay(30)
-            }
-
-            if (!isConnected) return false
-
-            // 3. OTA_END
-            delay(1500.toDuration(DurationUnit.MILLISECONDS))
-            otaAckDeferred = CompletableDeferred()
-            char.value = buildOtaEndFrame()
-            gatt?.writeCharacteristic(char)
-
-            val endAck = withTimeoutOrNull(3000.toDuration(DurationUnit.MILLISECONDS)) { otaAckDeferred?.await() }
-            if (endAck == ((0x82 shl 8) or 0x01)) {
-                success = true
-            } else {
-                Log.w(TAG, "OTA_END ack mismatch or timeout. Ack: $endAck")
-            }
-
-        } catch (e: Exception) {
-            Log.e(TAG, "OTA Exception", e)
-        } finally {
-            isOtaRunning = false
-            otaAckDeferred = null
-            writeCharacteristic?.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT // 🔥 คืนค่า
-        }
-        return success
-    }
-
-    private val gattCallback = object : BluetoothGattCallback() {
-        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                isConnected = true
-                isConnecting = false
-                gatt.discoverServices()
-                onConnectionStateChange?.invoke(true)
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                // 🔥 สำคัญ: เรียก cleanup ทันทีเมื่อหลุด
-                cleanup()
-                onConnectionStateChange?.invoke(false)
-            }
-        }
-
-        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                Log.d(TAG, "Services discovered, requesting MTU...")
-                // 🔥 1. ขอเพิ่ม MTU เป็น 250 ไบต์ก่อน (รองรับ Payload ได้ ~247 ไบต์)
-                gatt.requestMtu(250)
-            }
-        }
-
-        override fun onMtuChanged(gatt: BluetoothGatt?, mtu: Int, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                Log.d(TAG, "✅ MTU negotiated to: $mtu bytes")
-            } else {
-                Log.w(TAG, "⚠️ MTU request failed (status: $status), falling back to default MTU")
-            }
-
-            // 🔥 2. ตั้งค่า Characteristic หลังจากเจรจา MTU เสร็จสิ้น (หรือล้มเหลวแต่ยังเชื่อมต่อได้)
-            val service = gatt?.getService(SERVICE_UUID)
-            if (service != null) {
-                writeCharacteristic = service.getCharacteristic(WRITE_UUID)
-                notifyCharacteristic = service.getCharacteristic(NOTIFY_UUID)
-
-                if (notifyCharacteristic != null) {
-                    gatt?.setCharacteristicNotification(notifyCharacteristic, true)
-                    val descriptor = notifyCharacteristic!!.getDescriptor(CCCD_UUID)
-                    writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                newState == BluetoothProfile.STATE_CONNECTED &&
+                    tracker.advance(token, ConnectionState.SETTING_UP) -> {
+                    startTimeout(this, SETUP_TIMEOUT_MS)
+                    onConnectionStateChange?.invoke(ConnectionState.SETTING_UP, null)
+                    if (!gatt.discoverServices()) setupFailed("discoverServices rejected")
                 }
             }
-
-            // 🔥 3. ประกาศว่าพร้อมใช้งานแล้ว
-            isServicesReady = true
         }
 
+        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) = onMain {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                setupFailed("service discovery status=$status")
+            } else if (!mtuRequested) {
+                mtuRequested = true
+                // A small MTU still works for normal commands, so carry on if this is refused.
+                if (!gatt.requestMtu(250)) enableNotifications(gatt)
+            }
+        }
+
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) = onMain {
+            Log.d(TAG, "MTU $mtu, status=$status")
+            if (mtuRequested) enableNotifications(gatt)
+        }
+
+        private fun enableNotifications(gatt: BluetoothGatt) {
+            if (notifyRequested) return
+            notifyRequested = true
+            val service = gatt.getService(SERVICE_UUID)
+            val notify = service?.getCharacteristic(NOTIFY_UUID)
+            val cccd = notify?.getDescriptor(CCCD_UUID)
+            writeCharacteristic = service?.getCharacteristic(WRITE_UUID)
+            if (writeCharacteristic == null || notify == null || cccd == null) {
+                setupFailed("LED service not found")
+            } else if (!gatt.setCharacteristicNotification(notify, true) || !writeCccd(gatt, cccd)) {
+                setupFailed("enabling notifications rejected")
+            }
+        }
+
+        override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) = onMain {
+            if (descriptor.uuid != CCCD_UUID) return@onMain
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                setupFailed("CCCD write status=$status")
+            } else if (tracker.advance(token, ConnectionState.READY)) {
+                // Only now is the GATT free to accept commands.
+                timeoutJob?.cancel()
+                timeoutJob = null
+                onConnectionStateChange?.invoke(ConnectionState.READY, null)
+            }
+        }
+
+        private fun setupFailed(why: String) {
+            Log.e(TAG, "Setup failed: $why")
+            endSession(this, DisconnectReason.SETUP_FAILED)
+        }
+
+        // The pre-API-33 callback; newer Android versions forward to it as well.
         @Deprecated("Deprecated in Java")
         @Suppress("DEPRECATION")
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-            val value = characteristic.value ?: return
-            rxBuffer.write(value)
+            // Copy before posting: the stack reuses the characteristic for the next notification.
+            val value = characteristic.value?.copyOf() ?: return
+            onMain { rxFrames.append(value).forEach(::handleFrame) }
+        }
 
-            if (rxBuffer.size() >= 1) {
-                val len = rxBuffer.toByteArray()[0].toInt() and 0xFF
-                val expectedTotal = len + 1
+        override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) = onMain {
+            if (status != BluetoothGatt.GATT_SUCCESS) Log.e(TAG, "BLE write failed, status=$status")
+            writeDeferred?.complete(status == BluetoothGatt.GATT_SUCCESS)
+        }
+    }
 
-                if (rxBuffer.size() >= expectedTotal) {
-                    val fullFrame = rxBuffer.toByteArray().copyOf(expectedTotal)
-                    val remaining = rxBuffer.toByteArray().copyOfRange(expectedTotal, rxBuffer.size())
-                    rxBuffer.reset()
-                    if (remaining.isNotEmpty()) rxBuffer.write(remaining)
-
-                    val funcCode = fullFrame[2].toInt() and 0xFF
-
-                    // 🔥 OTA ACK Interception
-                    if (funcCode == 0x80 || funcCode == 0x81 || funcCode == 0x82 || funcCode == 0x83) {
-                        if (fullFrame.size >= 7) {
-                            val dataVal = ((fullFrame[5].toInt() and 0xFF) shl 8) or (fullFrame[6].toInt() and 0xFF)
-                            otaAckDeferred?.complete((funcCode shl 8) or dataVal)
-                        }
-                        onCharacteristicReceived?.invoke(fullFrame)
-                        return
-                    }
-
-                    val dataStart = 7
-                    val dataEnd = expectedTotal - 2
-
-                    if (dataEnd > dataStart && (dataEnd - dataStart) % 2 == 0) {
-                        val numRegs = (dataEnd - dataStart) / 2
-                        val registers = IntArray(numRegs)
-                        for (i in 0 until numRegs) {
-                            registers[i] = ((fullFrame[dataStart + i * 2].toInt() and 0xFF) shl 8) or
-                                    (fullFrame[dataStart + i * 2 + 1].toInt() and 0xFF)
-                        }
-
-                        if (funcCode == 0x04) {
-                            onInputRegisterReceived?.invoke(registers)
-                        } else if (funcCode == 0x03) {
-                            onHoldingRegisterReceived?.invoke(pendingReadStartAddr, registers)
-                            pendingReadStartAddr = -1
-                        }
-                    }
-                    onCharacteristicReceived?.invoke(fullFrame)
+    private fun handleFrame(frame: ByteArray) {
+        val func = frame[2].toInt() and 0xFF
+        if (func in LedProtocol.FUNC_OTA_START..LedProtocol.FUNC_OTA_ABORT) {
+            if (frame.size >= 7) otaAckDeferred?.complete((func shl 8) or LedProtocol.word(frame, 5))
+        } else {
+            LedProtocol.parseRegisters(frame)?.let { block ->
+                if (block.func == LedProtocol.FUNC_READ_INPUT) {
+                    onInputRegisterReceived?.invoke(block.values)
+                } else {
+                    if (block.start == LedProtocol.REG_LED_COUNT) ledCountDeferred?.complete(block.values[0])
+                    onHoldingRegisterReceived?.invoke(block.start, block.values)
                 }
             }
         }
+        onCharacteristicReceived?.invoke(frame)
+    }
 
-        override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-            // No-op
+    // --- GATT writes ---
+    private fun writeCccd(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor): Boolean {
+        val value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return gatt.writeDescriptor(descriptor, value) == BluetoothStatusCodes.SUCCESS
         }
+        @Suppress("DEPRECATION")
+        return descriptor.setValue(value) && gatt.writeDescriptor(descriptor)
+    }
 
-        override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-//                Log.d(TAG, "BLE Write success")
-                writeDeferred?.complete(true)
-            } else {
-                Log.e(TAG, "BLE Write failed with status: $status")
-                writeDeferred?.complete(false)
+    /** Hands a frame to the Bluetooth stack, retrying while it is busy with another operation. */
+    private suspend fun writeFrame(frame: ByteArray, writeType: Int): Boolean {
+        repeat(WRITE_ATTEMPTS) {
+            val gatt = session?.gatt
+            val characteristic = session?.writeCharacteristic
+            if (!isConnected || gatt == null || characteristic == null) return false
+            if (tryWrite(gatt, characteristic, frame, writeType)) return true
+            delay(WRITE_RETRY_MS)
+        }
+        return false
+    }
+
+    private fun tryWrite(
+        gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, frame: ByteArray, type: Int
+    ): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return gatt.writeCharacteristic(characteristic, frame, type) == BluetoothStatusCodes.SUCCESS
+        }
+        characteristic.writeType = type
+        @Suppress("DEPRECATION")
+        return characteristic.setValue(frame) && gatt.writeCharacteristic(characteristic)
+    }
+
+    // --- Command queue ---
+    private suspend fun processCommandQueue() {
+        for (frame in commandChannel) {
+            val target = session
+            if (!isConnected || target == null || isOtaRunning) continue
+
+            val ack = CompletableDeferred<Boolean>()
+            writeDeferred = ack
+            if (!writeFrame(frame, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)) {
+                Log.e(TAG, "Write rejected by the Bluetooth stack")
+                if (++rejectedWrites >= MAX_REJECTED_WRITES) endSession(target, DisconnectReason.LINK_LOST)
+                continue
+            }
+            rejectedWrites = 0
+            if (withTimeoutOrNull(WRITE_TIMEOUT_MS) { ack.await() } == null) {
+                // Unacknowledged for this long means the device is gone.
+                endSession(target, DisconnectReason.LINK_LOST)
+                continue
+            }
+            // เว้นให้ ESP32 ประกอบ Fragment และตอบกลับก่อนคำสั่งถัดไป
+            delay(50)
+        }
+    }
+
+    private fun enqueue(frame: ByteArray): Boolean =
+        isConnected && commandChannel.trySend(frame).isSuccess
+
+    fun queueWriteSingleReg(address: Int, value: Int) = enqueue(LedProtocol.writeSingle(address, value))
+
+    fun queueWriteMultiReg(startAddr: Int, values: IntArray) = enqueue(LedProtocol.writeMulti(startAddr, values))
+
+    fun queueWriteBitMask(address: Int, bitPos: Int, bitVal: Int) = enqueue(LedProtocol.writeBit(address, bitPos, bitVal))
+
+    fun queueReadHoldReg(startAddr: Int, quantity: Int) = enqueue(LedProtocol.readHold(startAddr, quantity))
+
+    fun queueReadInputReg(startAddr: Int, quantity: Int) = enqueue(LedProtocol.readInput(startAddr, quantity))
+
+    fun sendCustomPixels(startLed: Int, colors: List<Color>) {
+        val chunkSize = 40 // ส่งทีละ 40 ดวง
+        colors.chunked(chunkSize).forEachIndexed { chunkIndex, chunk ->
+            // Reg คู่เก็บ R, Reg คี่เก็บ G(บน) B(ล่าง)
+            val registers = IntArray(chunk.size * 2)
+            chunk.forEachIndexed { j, color ->
+                registers[j * 2] = (color.red * 255).toInt() and 0xFF
+                registers[j * 2 + 1] =
+                    ((color.green * 255).toInt() shl 8) or ((color.blue * 255).toInt() and 0xFF)
+            }
+            val firstLed = startLed + chunkIndex * chunkSize
+            queueWriteMultiReg(LedProtocol.REG_CUSTOM_PIXELS + firstLed * 2, registers)
+        }
+    }
+
+    // --- LED count ---
+
+    /** The device's LED count, or null if it did not answer or its firmware has no such register. */
+    suspend fun readLedCount(): Int? {
+        val reply = CompletableDeferred<Int?>()
+        ledCountDeferred = reply
+        if (!queueReadHoldReg(LedProtocol.REG_LED_COUNT, 1)) return null
+        // Old firmware answers 0 here, which is not a valid count.
+        return withTimeoutOrNull(LED_COUNT_TIMEOUT_MS) { reply.await() }?.takeIf(LedCount::isValid)
+    }
+
+    /** Writes the count and reads it back. Returns what the device now reports, null if unknown. */
+    suspend fun writeLedCount(count: Int): Int? {
+        if (!LedCount.isValid(count)) return null
+        if (!queueWriteSingleReg(LedProtocol.REG_LED_COUNT, count)) return null
+        return readLedCount()
+    }
+
+    // --- OTA ---
+    suspend fun performOtaUpdate(firmware: ByteArray, onProgress: (Int, Int) -> Unit): Boolean =
+        withContext(Dispatchers.Main.immediate) {
+            if (!isConnected || isOtaRunning) return@withContext false
+            isOtaRunning = true
+            try {
+                sendFirmware(firmware, onProgress)
+            } finally {
+                isOtaRunning = false
+                otaAckDeferred = null
             }
         }
+
+    private suspend fun sendFirmware(firmware: ByteArray, onProgress: (Int, Int) -> Unit): Boolean {
+        val chunkSize = 236
+        if (!otaRequest(LedProtocol.otaStart(firmware.size), LedProtocol.FUNC_OTA_START, 5000)) return false
+
+        // OTA_DATA (Fire-and-forget)
+        val totalChunks = (firmware.size + chunkSize - 1) / chunkSize
+        for (i in 0 until totalChunks) {
+            val start = i * chunkSize
+            val chunk = firmware.copyOfRange(start, minOf(start + chunkSize, firmware.size))
+            if (!writeFrame(LedProtocol.otaData(chunk), BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)) {
+                Log.e(TAG, "OTA chunk ${i + 1}/$totalChunks could not be sent")
+                return false
+            }
+            onProgress(i + 1, totalChunks)
+            delay(if ((i + 1) % 400 == 0) 100 else 30)
+        }
+
+        delay(1500)
+        return otaRequest(LedProtocol.otaEnd(), LedProtocol.FUNC_OTA_END, 3000)
+    }
+
+    private suspend fun otaRequest(frame: ByteArray, func: Int, timeoutMs: Long): Boolean {
+        val reply = CompletableDeferred<Int>()
+        otaAckDeferred = reply
+        if (!writeFrame(frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)) return false
+        val ack = withTimeoutOrNull(timeoutMs) { reply.await() }
+        if (ack != ((func shl 8) or 1)) Log.e(TAG, "OTA command 0x%02X failed, ack=$ack".format(func))
+        return ack == ((func shl 8) or 1)
     }
 }

@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Analytics
@@ -40,6 +41,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import cc.bzcom.ledstripcontroller.ui.theme.LEDStripControllerTheme
@@ -87,6 +89,12 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onDestroy() {
+        // Otherwise the old GATT stays connected and the strip stops advertising.
+        bleManager.close()
+        super.onDestroy()
+    }
 }
 
 @SuppressLint("MissingPermission")
@@ -96,8 +104,8 @@ fun MainScreen(bleManager: BleManager) {
     val context = LocalContext.current
     var selectedTab by remember { mutableIntStateOf(0) }
 
-    var isConnected by remember { mutableStateOf(false) }
-    var isConnecting by remember { mutableStateOf(false) }
+    var connectionState by remember { mutableStateOf(ConnectionState.IDLE) }
+    val isConnected = connectionState == ConnectionState.READY
     var isScanning by remember { mutableStateOf(false) }
     var deviceName by remember { mutableStateOf("กดสแกนเพื่อค้นหาอุปกรณ์") }
     var foundDevice by remember { mutableStateOf<BluetoothDevice?>(null) }
@@ -118,7 +126,11 @@ fun MainScreen(bleManager: BleManager) {
     var audioLevel by remember { mutableIntStateOf(0) }
     var uptime by remember { mutableLongStateOf(0) }
 
-    val pixelColors = remember { mutableStateListOf<Color>().apply { repeat(120) { add(Color.Black) } } }
+    // จำนวน LED ที่อ่านได้จากอุปกรณ์ (null = ยังไม่ทราบ หรือเฟิร์มแวร์ไม่รองรับ)
+    var ledCount by remember { mutableStateOf<Int?>(null) }
+    var isLedCountBusy by remember { mutableStateOf(false) }
+
+    val pixelColors = remember { mutableStateListOf<Color>().apply { repeat(LedCount.LEGACY) { add(Color.Black) } } }
     var selectedPixelIndex by remember { mutableIntStateOf(-1) }
     var isEraserActive by remember { mutableStateOf(false) }
 
@@ -136,11 +148,15 @@ fun MainScreen(bleManager: BleManager) {
     var otaEtaText by remember { mutableStateOf("") }
     var otaStartMillis by remember { mutableLongStateOf(0L) }
 
+    fun beginScan() {
+        if (startScanning(bleManager, context) { deviceName = it }) isScanning = true
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions: Map<String, Boolean> ->
         if (permissions.all { it.value }) {
-            startScanning(bleManager, context) { name -> deviceName = name }
+            beginScan()
         } else {
             Toast.makeText(context, "จำเป็นต้องได้รับอนุญาต Bluetooth", Toast.LENGTH_SHORT).show()
         }
@@ -169,18 +185,29 @@ fun MainScreen(bleManager: BleManager) {
         bleManager.onDeviceFound = { device ->
             foundDevice = device
             deviceName = "พบ: ${device.name}\nแตะปุ่มเชื่อมต่อ"
-            isScanning = false // หยุดสถานะสแกนเมื่อเจอแล้ว
         }
-        bleManager.onConnectionStateChange = { connected ->
-            isConnected = connected
-            isConnecting = false
+        bleManager.onScanEnded = { result ->
             isScanning = false
-            deviceName = if (connected) "เชื่อมต่อแล้ว: LED-Strip-01" else "ยกเลิกการเชื่อมต่อ"
-
+            when (result) {
+                ScanEnd.FOUND -> Unit
+                ScanEnd.STOPPED -> deviceName = "หยุดสแกนแล้ว"
+                ScanEnd.TIMEOUT -> deviceName = "ไม่พบ LED-Strip-01 กดสแกนเพื่อลองใหม่"
+                ScanEnd.FAILED -> deviceName = "สแกนไม่สำเร็จ กดสแกนเพื่อลองใหม่"
+            }
+        }
+        bleManager.onConnectionStateChange = { state, reason ->
+            connectionState = state
+            deviceName = when (state) {
+                ConnectionState.CONNECTING -> "กำลังเชื่อมต่อ..."
+                ConnectionState.SETTING_UP -> "กำลังเตรียมการเชื่อมต่อ..."
+                ConnectionState.READY -> "เชื่อมต่อแล้ว: LED-Strip-01"
+                ConnectionState.IDLE -> disconnectMessage(reason)
+            }
             // 🔥 ถ้าหลุด ให้รีเซ็ตค่าต่างๆ ใน UI เพื่อป้องกันค่าเก่าค้าง
-            if (!connected) {
+            if (state == ConnectionState.IDLE) {
                 activeMode = 0
                 audioLevel = 0
+                ledCount = null
             }
         }
         bleManager.onCharacteristicReceived = { data ->
@@ -195,8 +222,8 @@ fun MainScreen(bleManager: BleManager) {
         }
         // 🔥 รับค่า Holding Register (Config) ตอนเชื่อมต่อ
         bleManager.onHoldingRegisterReceived = { startAddr, registers ->
-            if (startAddr == 0 && registers.size >= 16) {
-                // 1. อัปเดตค่าพื้นฐาน (Register 0-15)
+            if (startAddr == 0 && registers.size >= 18) {
+                // 1. อัปเดตค่าพื้นฐาน (Register 0-17)
                 selectedModeIndex = registers[1].coerceIn(0, MODE_NAMES.size - 1)
                 speed = registers[2].toFloat()
                 brightness = registers[6].toFloat()
@@ -218,7 +245,7 @@ fun MainScreen(bleManager: BleManager) {
             } else if (startAddr >= 32) {
                 // 2. อัปเดตค่า Custom Pixel (Register 32+)
                 val pixelIndex = (startAddr - 32) / 2
-                for (i in registers.indices step 2) {
+                for (i in 0 until registers.size - 1 step 2) {
                     val targetIndex = pixelIndex + (i / 2)
                     if (targetIndex < pixelColors.size) {
                         val r = (registers[i] and 0xFF).toFloat()
@@ -231,36 +258,65 @@ fun MainScreen(bleManager: BleManager) {
         }
     }
 
+    suspend fun loadLedCount() {
+        isLedCountBusy = true
+        try {
+            // ลองซ้ำหนึ่งครั้ง เผื่อการตอบกลับครั้งแรกหาย
+            ledCount = bleManager.readLedCount() ?: bleManager.readLedCount()
+        } finally {
+            isLedCountBusy = false
+        }
+    }
+
     LaunchedEffect(isConnected) {
         if (isConnected) {
-            var waitCount = 0
-            while (!bleManager.isServicesReady && waitCount < 30) {
-                delay(100.toDuration(DurationUnit.MILLISECONDS))
-                waitCount++
-            }
-            if (bleManager.isServicesReady) {
-                bleManager.queueReadHoldReg(0, 18)
-                delay(150.toDuration(DurationUnit.MILLISECONDS))
-                bleManager.queueReadInputReg(0, 6)
-                while (isConnected) {
-                    delay(250.toDuration(DurationUnit.MILLISECONDS))
-                    if (!bleManager.isOtaRunning) bleManager.queueReadInputReg(0, 6)
-                }
+            bleManager.queueReadHoldReg(0, 18)
+            loadLedCount()
+            while (true) {
+                if (!bleManager.isOtaRunning) bleManager.queueReadInputReg(0, 6)
+                delay(250.toDuration(DurationUnit.MILLISECONDS))
             }
         }
     }
 
+    // ปรับตารางดวงไฟให้ตรงกับจำนวน LED จริง โดยไม่ล้างสีเดิม
+    LaunchedEffect(ledCount) {
+        val count = ledCount ?: return@LaunchedEffect
+        while (pixelColors.size > count) pixelColors.removeAt(pixelColors.lastIndex)
+        while (pixelColors.size < count) pixelColors.add(Color.Black)
+        if (selectedPixelIndex >= count) selectedPixelIndex = -1
+    }
+
     // 🔥 อ่านค่า Custom Pixel จาก ESP32 เมื่อโหมดเป็น Custom (13) และเชื่อมต่ออยู่
-    LaunchedEffect(selectedModeIndex, isConnected) {
+    LaunchedEffect(selectedModeIndex, isConnected, ledCount) {
         if (isConnected && selectedModeIndex == 13) {
-            val totalPixels = 120
+            val totalPixels = ledCount ?: LedCount.LEGACY
             val chunkPixels = 20
 
             for (i in 0 until totalPixels step chunkPixels) {
                 val qty = minOf(chunkPixels, totalPixels - i)
-                val startAddr = 32 + i * 2
+                val startAddr = LedProtocol.REG_CUSTOM_PIXELS + i * 2
                 bleManager.queueReadHoldReg(startAddr, qty * 2) // ใช้ queue
                 delay(150.toDuration(DurationUnit.MILLISECONDS))
+            }
+        }
+    }
+
+    fun applyLedCount(count: Int) {
+        if (isLedCountBusy) return
+        isLedCountBusy = true
+        scope.launch {
+            try {
+                val reported = bleManager.writeLedCount(count)
+                if (reported != null) ledCount = reported
+                val message = when (reported) {
+                    count -> "ตั้งจำนวน LED เป็น $count ดวงแล้ว"
+                    null -> "อุปกรณ์ไม่ยืนยันค่า กรุณาลองใหม่"
+                    else -> "ตั้งค่าไม่สำเร็จ อุปกรณ์ยังใช้ $reported ดวง"
+                }
+                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+            } finally {
+                isLedCountBusy = false
             }
         }
     }
@@ -293,6 +349,8 @@ fun MainScreen(bleManager: BleManager) {
             }
             isOtaRunning = false
             otaEtaText = ""
+            otaStatus = if (success) "✅ อัปเดตสำเร็จ อุปกรณ์กำลังรีสตาร์ท กรุณาเชื่อมต่อใหม่"
+            else "❌ อัปเดตไม่สำเร็จ กรุณาลองใหม่"
         }
     }
 
@@ -341,11 +399,12 @@ fun MainScreen(bleManager: BleManager) {
             when (selectedTab) {
                 0 -> ControlTabContent(
                     bleManager, context,
-                    isConnected, { isConnected = it },
-                    isConnecting, { isConnecting = it },
-                    isScanning, { isScanning = it },
+                    connectionState,
+                    isScanning, { beginScan() },
                     foundDevice,
-                    deviceName, { deviceName = it },
+                    deviceName,
+                    ledCount, isLedCountBusy, isOtaRunning,
+                    { applyLedCount(it) }, { scope.launch { loadLedCount() } },
                     selectedModeIndex, { selectedModeIndex = it },
                     brightness, { brightness = it },
                     speed, { speed = it },
@@ -385,11 +444,12 @@ fun MainScreen(bleManager: BleManager) {
 fun ControlTabContent(
     bleManager: BleManager,
     context: android.content.Context,
-    isConnected: Boolean, onIsConnectedChange: (Boolean) -> Unit,
-    isConnecting: Boolean, onIsConnectingChange: (Boolean) -> Unit,
-    isScanning: Boolean, onIsScanningChange: (Boolean) -> Unit,
+    connectionState: ConnectionState,
+    isScanning: Boolean, onStartScan: () -> Unit,
     foundDevice: BluetoothDevice?,
-    deviceName: String, onDeviceNameChage: (String)->Unit,
+    deviceName: String,
+    ledCount: Int?, isLedCountBusy: Boolean, isOtaRunning: Boolean,
+    onApplyLedCount: (Int) -> Unit, onReloadLedCount: () -> Unit,
     selectedModeIndex: Int, onSelectedModeChange: (Int) -> Unit,
     brightness: Float, onBrightnessChange: (Float) -> Unit,
     speed: Float, onSpeedChange: (Float) -> Unit,
@@ -400,6 +460,9 @@ fun ControlTabContent(
     audioBrightMax: Float, onAudioBrightMaxChange: (Float) -> Unit,
     permissionLauncher: androidx.activity.result.ActivityResultLauncher<Array<String>>
 ) {
+    val isConnected = connectionState == ConnectionState.READY
+    val isConnecting = connectionState == ConnectionState.CONNECTING || connectionState == ConnectionState.SETTING_UP
+
     Column(modifier = Modifier
         .fillMaxSize()
         .verticalScroll(rememberScrollState())
@@ -411,36 +474,17 @@ fun ControlTabContent(
 
                 Button(
                     onClick = {
-                        if (bleManager.isConnected) {
-                            bleManager.disconnect()
-                            // ไม่ต้อง set state เอง เพราะ callback จะจัดการให้
-                        }
-                        else if (isConnecting) {
-                            // กำลังเชื่อมต่ออยู่ ห้ามกดซ้ำ
-                            Toast.makeText(context, "กำลังเชื่อมต่อ...", Toast.LENGTH_SHORT).show()
-                        }
-                        else if (foundDevice != null) {
-                            onIsConnectingChange(true)
-                            onDeviceNameChage("กำลังเชื่อมต่อ...")
-                            bleManager.connect(foundDevice!!)
-                        }
-                        else {
-                            // เริ่มสแกนใหม่
-                            if (!bleManager.isScanning) {
-                                checkPermissionsAndRequest(context, permissionLauncher) {
-                                    bleManager.startScan()
-                                    onIsScanningChange(true)
-                                    onDeviceNameChage("กำลังสแกนหา LED-Strip-01...")
-                                }
-                            }
+                        when {
+                            isConnected -> bleManager.disconnect()
+                            foundDevice != null -> bleManager.connect(foundDevice)
+                            else -> checkPermissionsAndRequest(context, permissionLauncher, onStartScan)
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = !isConnecting, // ปิดปุ่มตอนกำลังเชื่อมต่อ
+                    enabled = !isConnecting && !isScanning, // ระหว่างนี้ใช้ปุ่มยกเลิกด้านล่างแทน
                     colors = ButtonDefaults.buttonColors(
                         containerColor = when {
-                            bleManager.isConnected -> MaterialTheme.colorScheme.error
-                            isConnecting -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f)
+                            isConnected -> MaterialTheme.colorScheme.error
                             foundDevice != null -> Color(0xFF8aff99)
                             else -> MaterialTheme.colorScheme.primary
                         }
@@ -448,18 +492,35 @@ fun ControlTabContent(
                 ) {
                     Text(
                         when {
-                            bleManager.isConnected -> "ตัดการเชื่อมต่อ"
+                            isConnected -> "ตัดการเชื่อมต่อ"
                             isConnecting -> "กำลังเชื่อมต่อ..."
-                            bleManager.isScanning -> "กำลังสแกน..."
+                            isScanning -> "กำลังสแกน..."
                             foundDevice != null -> "เชื่อมต่อ"
                             else -> "สแกน"
                         }
                     )
                 }
+                if (isConnecting || isScanning) {
+                    OutlinedButton(
+                        onClick = { if (isConnecting) bleManager.disconnect() else bleManager.stopScan() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("ยกเลิก")
+                    }
+                }
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(deviceName, style = MaterialTheme.typography.bodySmall)
             }
         }
+
+        LedCountCard(
+            isConnected = isConnected,
+            ledCount = ledCount,
+            isBusy = isLedCountBusy,
+            isOtaRunning = isOtaRunning,
+            onApply = onApplyLedCount,
+            onReload = onReloadLedCount
+        )
 
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp)) {
@@ -575,6 +636,80 @@ fun ControlTabContent(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LedCountCard(
+    isConnected: Boolean,
+    ledCount: Int?,
+    isBusy: Boolean,
+    isOtaRunning: Boolean,
+    onApply: (Int) -> Unit,
+    onReload: () -> Unit
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                if (ledCount != null) "จำนวน LED: $ledCount ดวง" else "จำนวน LED",
+                style = MaterialTheme.typography.titleMedium
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            when {
+                !isConnected -> Text("เชื่อมต่ออุปกรณ์เพื่อดูและปรับจำนวน", style = MaterialTheme.typography.bodySmall)
+                ledCount == null && isBusy -> Text("กำลังอ่านค่าจากอุปกรณ์...", style = MaterialTheme.typography.bodySmall)
+                ledCount == null -> {
+                    Text(
+                        "อ่านค่าไม่ได้ เฟิร์มแวร์ในอุปกรณ์อาจยังไม่รองรับการปรับจำนวน LED",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    TextButton(onClick = onReload, enabled = !isOtaRunning) { Text("อ่านค่าอีกครั้ง") }
+                }
+                else -> LedCountEditor(ledCount, enabled = !isBusy && !isOtaRunning, onApply = onApply)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LedCountEditor(ledCount: Int, enabled: Boolean, onApply: (Int) -> Unit) {
+    var input by remember(ledCount) { mutableStateOf(ledCount.toString()) }
+    val newCount = LedCount.parse(input)
+
+    fun step(delta: Int) {
+        input = ((input.toIntOrNull() ?: ledCount) + delta).coerceIn(LedCount.MIN, LedCount.MAX).toString()
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        OutlinedButton(onClick = { step(-1) }, enabled = enabled) { Text("−") }
+        OutlinedTextField(
+            value = input,
+            onValueChange = { text -> if (text.length <= 3 && text.all { it in '0'..'9' }) input = text },
+            enabled = enabled,
+            singleLine = true,
+            isError = newCount == null,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.weight(1f)
+        )
+        OutlinedButton(onClick = { step(1) }, enabled = enabled) { Text("+") }
+    }
+    Text(
+        "ใส่ได้ ${LedCount.MIN}–${LedCount.MAX} ดวง และให้พอดีกับกำลังของแหล่งจ่ายไฟ",
+        style = MaterialTheme.typography.bodySmall,
+        color = if (newCount == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    Spacer(modifier = Modifier.height(8.dp))
+    Button(
+        onClick = { newCount?.let(onApply) },
+        enabled = enabled && newCount != null && newCount != ledCount,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        // แสดงค่าเดิมและค่าใหม่บนปุ่ม เพื่อให้เห็นก่อนกดถ้าพิมพ์ผิด
+        Text(if (newCount != null && newCount != ledCount) "เปลี่ยนจาก $ledCount เป็น $newCount ดวง" else "ตั้งจำนวน LED")
     }
 }
 
@@ -774,20 +909,26 @@ private fun checkPermissionsAndRequest(
     if (notGranted.isEmpty()) onGranted() else permissionLauncher.launch(notGranted.toTypedArray())
 }
 
+private fun disconnectMessage(reason: DisconnectReason?) = when (reason) {
+    DisconnectReason.LINK_LOST -> "การเชื่อมต่อหลุด กดเชื่อมต่อเพื่อลองใหม่"
+    DisconnectReason.CONNECT_FAILED -> "เชื่อมต่อไม่สำเร็จ กดเชื่อมต่อเพื่อลองใหม่"
+    DisconnectReason.TIMEOUT -> "อุปกรณ์ไม่ตอบสนอง กดเชื่อมต่อเพื่อลองใหม่"
+    DisconnectReason.SETUP_FAILED -> "เตรียมการเชื่อมต่อไม่สำเร็จ กดเชื่อมต่อเพื่อลองใหม่"
+    DisconnectReason.USER, null -> "ยกเลิกการเชื่อมต่อ"
+}
+
+/** Returns true if a scan is now running. Permissions must already be granted. */
 @SuppressLint("MissingPermission")
-private fun startScanning(bleManager: BleManager, context: android.content.Context, onDeviceNameUpdate: (String) -> Unit) {
+private fun startScanning(bleManager: BleManager, context: android.content.Context, onDeviceNameUpdate: (String) -> Unit): Boolean {
     val bluetoothManager = context.getSystemService(android.content.Context.BLUETOOTH_SERVICE) as BluetoothManager
-    val bluetoothAdapter = bluetoothManager.adapter
-    if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
-        if (!bluetoothAdapter.isEnabled) {
-            val enableBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
-            (context as android.app.Activity).startActivityForResult(enableBtIntent, 1)
-            onDeviceNameUpdate("กรุณาเปิด Bluetooth ก่อน")
-            return
-        }
+    if (bluetoothManager.adapter?.isEnabled != true) {
+        (context as android.app.Activity).startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), 1)
+        onDeviceNameUpdate("กรุณาเปิด Bluetooth ก่อน")
+        return false
     }
-    onDeviceNameUpdate("กำลังสแกนหา LED-Strip-01...")
-    bleManager.startScan()
+    val started = bleManager.startScan()
+    onDeviceNameUpdate(if (started) "กำลังสแกนหา LED-Strip-01..." else "เริ่มสแกนไม่สำเร็จ กรุณาลองใหม่")
+    return started
 }
 
 @Composable
