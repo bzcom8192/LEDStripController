@@ -38,7 +38,7 @@ class LedProtocolTest {
     @Test
     fun paddedFrames_keepTheirOriginalLayout() {
         assertArrayEquals(bytes(10, 1, 0x33, 0, 0, 1, 1, 0, 0), LedProtocol.writeBit(0, 1, 1).copyOf(9))
-        assertArrayEquals(bytes(10, 1, 0x80, 0, 0x12, 0x34, 0x56, 0, 0), LedProtocol.otaStart(0x123456).copyOf(9))
+        assertArrayEquals(bytes(10, 1, 0x80, 0, 0x12, 0x34, 0x56, 0, 0), LedProtocol.otaStartLegacy(0x123456).copyOf(9))
     }
 
     @Test

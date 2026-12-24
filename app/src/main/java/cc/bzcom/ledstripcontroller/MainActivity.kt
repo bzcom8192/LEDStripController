@@ -144,6 +144,7 @@ fun MainScreen(bleManager: BleManager) {
     var otaProgress by remember { mutableFloatStateOf(0f) }
     var otaStatus by remember { mutableStateOf("ยังไม่ได้เลือกไฟล์ firmware") }
     var isOtaRunning by remember { mutableStateOf(false) }
+    var otaStep by remember { mutableStateOf<OtaStep?>(null) }
     val scope = rememberCoroutineScope()
     var otaEtaText by remember { mutableStateOf("") }
     var otaStartMillis by remember { mutableLongStateOf(0L) }
@@ -333,10 +334,19 @@ fun MainScreen(bleManager: BleManager) {
                 isOtaRunning = false
                 return@launch
             }
-            otaStatus = "กำลังส่ง firmware (${bytes.size} bytes)..."
-            otaStartMillis = System.currentTimeMillis()
-            otaEtaText = "กำลังคำนวณเวลา..."
-            val success = bleManager.performOtaUpdate(bytes) { current, total ->
+            val result = bleManager.performOtaUpdate(bytes, onStep = { step ->
+                otaStep = step
+                otaStatus = when (step) {
+                    OtaStep.CHECKING -> "กำลังตรวจสอบสิทธิ์กับอุปกรณ์..."
+                    OtaStep.WAITING_FOR_BUTTON -> "รอการกดปุ่ม BOOT บนบอร์ด..."
+                    OtaStep.SENDING -> "กำลังส่ง firmware (${bytes.size} bytes)..."
+                    OtaStep.VERIFYING -> "ส่งครบแล้ว กำลังรออุปกรณ์ตรวจสอบ..."
+                }
+                if (step == OtaStep.SENDING) {
+                    otaStartMillis = System.currentTimeMillis()
+                    otaEtaText = "กำลังคำนวณเวลา..."
+                }
+            }) { current, total ->
                 val p = current.toFloat() / total
                 otaProgress = p
                 val elapsed = System.currentTimeMillis() - otaStartMillis
@@ -348,9 +358,9 @@ fun MainScreen(bleManager: BleManager) {
                 } else "กำลังคำนวณเวลา..."
             }
             isOtaRunning = false
+            otaStep = null
             otaEtaText = ""
-            otaStatus = if (success) "✅ อัปเดตสำเร็จ อุปกรณ์กำลังรีสตาร์ท กรุณาเชื่อมต่อใหม่"
-            else "❌ อัปเดตไม่สำเร็จ กรุณาลองใหม่"
+            otaStatus = otaResultMessage(result)
         }
     }
 
@@ -426,6 +436,7 @@ fun MainScreen(bleManager: BleManager) {
                 3 -> OtaTabContent(
                     isConnected = isConnected,
                     isOtaRunning = isOtaRunning,
+                    isWaitingForButton = otaStep == OtaStep.WAITING_FOR_BUTTON,
                     otaFileName = otaFileName,
                     otaFileSize = otaFileSize,
                     otaProgress = otaProgress,
@@ -917,6 +928,18 @@ private fun disconnectMessage(reason: DisconnectReason?) = when (reason) {
     DisconnectReason.USER, null -> "ยกเลิกการเชื่อมต่อ"
 }
 
+private fun otaResultMessage(result: OtaResult) = when (result) {
+    OtaResult.SUCCESS -> "✅ อัปเดตสำเร็จ อุปกรณ์กำลังรีสตาร์ท กรุณาเชื่อมต่อใหม่"
+    OtaResult.NOT_CONNECTED -> "❌ การเชื่อมต่อหลุด กรุณาเชื่อมต่อแล้วลองใหม่"
+    OtaResult.KEY_ERROR -> "❌ มือถือสร้างหรือใช้กุญแจยืนยันตัวตนไม่ได้ ลองรีสตาร์ทมือถือ " +
+        "ถ้ายังไม่ได้ให้ติดตั้งแอปใหม่ แล้วกดปุ่ม BOOT บนบอร์ดยืนยันอีกครั้ง"
+    OtaResult.UNSUPPORTED_DEVICE -> "❌ เฟิร์มแวร์ในอุปกรณ์ใหม่กว่าที่แอปนี้รองรับ กรุณาอัปเดตแอป"
+    OtaResult.NOT_APPROVED -> "❌ ไม่ได้รับการยืนยันจากปุ่ม BOOT ภายในเวลา กดเริ่มอัปเดตเพื่อลองใหม่"
+    OtaResult.REFUSED -> "❌ อุปกรณ์ปฏิเสธการอัปเดต ตรวจสอบว่าไฟล์ถูกต้องและไม่ใหญ่เกินไป แล้วลองใหม่"
+    OtaResult.TRANSFER_FAILED -> "❌ ส่งข้อมูลไม่ครบ เฟิร์มแวร์เดิมยังอยู่ กรุณาลองใหม่"
+    OtaResult.NOT_CONFIRMED -> "❌ อุปกรณ์ไม่ยืนยันว่าอัปเดตสำเร็จ กรุณาเชื่อมต่อใหม่แล้วลองอีกครั้ง"
+}
+
 /** Returns true if a scan is now running. Permissions must already be granted. */
 @SuppressLint("MissingPermission")
 private fun startScanning(bleManager: BleManager, context: android.content.Context, onDeviceNameUpdate: (String) -> Unit): Boolean {
@@ -958,6 +981,7 @@ fun VuMeter(level: Int, maxLevel: Int = 4095) {
 fun OtaTabContent(
     isConnected: Boolean,
     isOtaRunning: Boolean,
+    isWaitingForButton: Boolean,
     otaFileName: String,
     otaFileSize: Long,
     otaProgress: Float,
@@ -1001,6 +1025,30 @@ fun OtaTabContent(
                     Text(otaEtaText, style = MaterialTheme.typography.bodySmall)
                 }
                 Text(otaStatus, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = if (isWaitingForButton) {
+                CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)
+            } else CardDefaults.cardColors()
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    if (isWaitingForButton) "กดปุ่ม BOOT บนบอร์ดค้างไว้ 1 วินาที" else "การอนุญาตให้มือถือเครื่องนี้อัปเดต",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    if (isWaitingForButton) {
+                        "ไฟสถานะบนบอร์ดจะกะพริบถี่ระหว่างรอ กดภายใน 60 วินาที แล้วการอัปเดตจะเริ่มเอง " +
+                            "กดเฉพาะเมื่อหน้าจอนี้แสดงอยู่"
+                    } else {
+                        "ครั้งแรก หรือหลังเปลี่ยนมือถือ/ติดตั้งแอปใหม่ แอปจะให้กดปุ่ม BOOT บนบอร์ดเพื่อยืนยัน " +
+                            "ครั้งต่อไปไม่ต้องกด อุปกรณ์จำมือถือได้ทีละ 1 เครื่อง เครื่องที่ยืนยันล่าสุดจะแทนเครื่องเดิม"
+                    },
+                    style = MaterialTheme.typography.bodySmall
+                )
             }
         }
     }

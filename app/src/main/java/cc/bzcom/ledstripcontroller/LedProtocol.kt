@@ -15,6 +15,8 @@ object LedProtocol {
     const val FUNC_OTA_DATA = 0x81
     const val FUNC_OTA_END = 0x82
     const val FUNC_OTA_ABORT = 0x83
+    const val FUNC_OTA_CHALLENGE = 0x84
+    const val FUNC_OTA_ENROLL = 0x85
 
     const val REG_LED_COUNT = 18
     const val REG_CUSTOM_PIXELS = 32
@@ -53,10 +55,32 @@ object LedProtocol {
         FUNC_WRITE_BIT, words(address) + byteArrayOf(bitPos.toByte(), bitVal.toByte(), 0, 0)
     )
 
-    // Same here: the firmware reads the 4 size bytes and ignores the padding.
-    fun otaStart(size: Int) = frame(FUNC_OTA_START, words(size ushr 16, size, 0))
+    /** Unsigned start for firmware up to 0.1.1, which ignores the padding. Newer firmware refuses it. */
+    fun otaStartLegacy(size: Int) = frame(FUNC_OTA_START, words(size ushr 16, size, 0))
+    fun otaStart(size: Int, imageHash: ByteArray, signature: ByteArray): ByteArray {
+        require(imageHash.size == 32 && signature.size == 64)
+        return frame(FUNC_OTA_START, words(size ushr 16, size) + imageHash + signature)
+    }
+
+    fun otaChallenge(keyId: ByteArray) = frame(FUNC_OTA_CHALLENGE, keyId)
+    fun otaEnroll(publicKey: ByteArray) = frame(FUNC_OTA_ENROLL, publicKey)
+    fun otaAbort() = frame(FUNC_OTA_ABORT, ByteArray(0))
     fun otaData(data: ByteArray) = frame(FUNC_OTA_DATA, data)
     fun otaEnd() = frame(FUNC_OTA_END, ByteArray(0))
+
+    fun function(frame: ByteArray): Int = frame[2].toInt() and 0xFF
+
+    /** The value in a short OTA reply (start, data, end, abort, enroll), or null if malformed. */
+    fun otaValue(frame: ByteArray): Int? = if (frame.size == 9) word(frame, 5) else null
+
+    /** Null if [frame] is malformed. A newer version may be longer; only version 1 is understood. */
+    fun parseChallenge(frame: ByteArray): OtaChallenge? {
+        if (frame.size < 7 || function(frame) != FUNC_OTA_CHALLENGE) return null
+        val version = frame[3].toInt() and 0xFF
+        val nonce = frame.copyOfRange(5, frame.size - 2)
+        if (version == OtaAuth.VERSION && nonce.size != OtaAuth.NONCE_SIZE) return null
+        return OtaChallenge(version, frame[4].toInt() == 1, nonce)
+    }
 
     /** Registers carried by a read response, or null if [frame] is not a well-formed one. */
     fun parseRegisters(frame: ByteArray): RegisterBlock? {

@@ -29,6 +29,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.security.GeneralSecurityException
 import java.util.UUID
 
 /** Why a connection (or connection attempt) ended. */
@@ -59,6 +60,12 @@ class BleManager(private val context: Context) {
         private const val WRITE_ATTEMPTS = 20
         private const val WRITE_RETRY_MS = 20L
         private const val MAX_REJECTED_WRITES = 5
+
+        private const val OTA_CHALLENGE_TIMEOUT_MS = 2_000L
+        private const val OTA_CHALLENGE_ATTEMPTS = 2
+        private const val OTA_START_TIMEOUT_MS = 5_000L
+        private const val OTA_APPROVAL_TIMEOUT_MS = 65_000L // the device gives up after 60 s
+        private const val OTA_END_TIMEOUT_MS = 3_000L
     }
 
     private val bluetoothManager =
@@ -88,7 +95,7 @@ class BleManager(private val context: Context) {
 
     private val rxFrames = FrameAssembler()
     private var writeDeferred: CompletableDeferred<Boolean>? = null
-    private var otaAckDeferred: CompletableDeferred<Int>? = null
+    private var otaReplies: Channel<ByteArray>? = null // only while an update is running
     private var ledCountDeferred: CompletableDeferred<Int?>? = null
     private var rejectedWrites = 0
 
@@ -220,7 +227,7 @@ class BleManager(private val context: Context) {
         rxFrames.reset()
         while (commandChannel.tryReceive().isSuccess) { /* drop commands meant for the old link */ }
         writeDeferred?.complete(false)
-        otaAckDeferred?.complete(-1)
+        otaReplies?.close()
         ledCountDeferred?.complete(null)
 
         onConnectionStateChange?.invoke(ConnectionState.IDLE, reason)
@@ -318,9 +325,8 @@ class BleManager(private val context: Context) {
     }
 
     private fun handleFrame(frame: ByteArray) {
-        val func = frame[2].toInt() and 0xFF
-        if (func in LedProtocol.FUNC_OTA_START..LedProtocol.FUNC_OTA_ABORT) {
-            if (frame.size >= 7) otaAckDeferred?.complete((func shl 8) or LedProtocol.word(frame, 5))
+        if (LedProtocol.function(frame) in LedProtocol.FUNC_OTA_START..LedProtocol.FUNC_OTA_ENROLL) {
+            otaReplies?.trySend(frame)
         } else {
             LedProtocol.parseRegisters(frame)?.let { block ->
                 if (block.func == LedProtocol.FUNC_READ_INPUT) {
@@ -438,21 +444,117 @@ class BleManager(private val context: Context) {
     }
 
     // --- OTA ---
-    suspend fun performOtaUpdate(firmware: ByteArray, onProgress: (Int, Int) -> Unit): Boolean =
-        withContext(Dispatchers.Main.immediate) {
-            if (!isConnected || isOtaRunning) return@withContext false
-            isOtaRunning = true
-            try {
-                sendFirmware(firmware, onProgress)
-            } finally {
-                isOtaRunning = false
-                otaAckDeferred = null
+
+    /**
+     * Sends [firmware], signed with this phone's key. If the device does not know the phone yet,
+     * someone has to hold its BOOT button first ([OtaStep.WAITING_FOR_BUTTON]).
+     */
+    suspend fun performOtaUpdate(
+        firmware: ByteArray, onStep: (OtaStep) -> Unit, onProgress: (Int, Int) -> Unit
+    ): OtaResult = withContext(Dispatchers.Main.immediate) {
+        if (!isConnected || isOtaRunning) return@withContext OtaResult.NOT_CONNECTED
+        isOtaRunning = true
+        val replies = Channel<ByteArray>(Channel.UNLIMITED)
+        otaReplies = replies
+        try {
+            onStep(OtaStep.CHECKING)
+            val refusal = startOta(replies, firmware, onStep)
+            if (refusal != null) refusal else {
+                onStep(OtaStep.SENDING)
+                sendFirmware(replies, firmware, onStep, onProgress)
             }
+        } finally {
+            isOtaRunning = false
+            otaReplies = null
+        }
+    }
+
+    /** Gets the device to accept the update. Returns null once it is ready for data. */
+    private suspend fun startOta(
+        replies: Channel<ByteArray>, firmware: ByteArray, onStep: (OtaStep) -> Unit
+    ): OtaResult? {
+        val key = keyOperation { OtaKeyStore.publicKey() } ?: return OtaResult.KEY_ERROR
+
+        var challenge = requestChallenge(replies, key)
+        if (challenge == null) {
+            if (!isConnected) return OtaResult.NOT_CONNECTED
+            // Firmware up to 0.1.1 ignores the question and takes unsigned updates. Newer firmware
+            // whose answer got lost refuses this, so nothing is weakened by trying.
+            Log.w(TAG, "No OTA challenge, trying the unsigned protocol")
+            return startReply(replies, LedProtocol.otaStartLegacy(firmware.size))
+        }
+        if (challenge.version != OtaAuth.VERSION) return OtaResult.UNSUPPORTED_DEVICE
+
+        if (!challenge.trusted) {
+            val refusal = requestApproval(replies, key, onStep)
+            if (refusal != null) return refusal
+            onStep(OtaStep.CHECKING)
+            challenge = requestChallenge(replies, key)
+            if (challenge?.trusted != true) return OtaResult.REFUSED
         }
 
-    private suspend fun sendFirmware(firmware: ByteArray, onProgress: (Int, Int) -> Unit): Boolean {
+        val nonce = challenge.nonce
+        val frame = keyOperation {
+            val hash = OtaAuth.sha256(firmware)
+            val signature = OtaKeyStore.sign(OtaAuth.message(nonce, firmware.size, hash))
+            LedProtocol.otaStart(firmware.size, hash, signature)
+        } ?: return OtaResult.KEY_ERROR
+        return startReply(replies, frame)
+    }
+
+    private suspend fun startReply(replies: Channel<ByteArray>, frame: ByteArray): OtaResult? = when {
+        otaRequest(replies, frame, OTA_START_TIMEOUT_MS)?.let(LedProtocol::otaValue) == 1 -> null
+        isConnected -> OtaResult.REFUSED
+        else -> OtaResult.NOT_CONNECTED
+    }
+
+    private suspend fun requestChallenge(replies: Channel<ByteArray>, key: ByteArray): OtaChallenge? {
+        val frame = LedProtocol.otaChallenge(OtaAuth.keyId(key))
+        // ลองซ้ำ เผื่อการตอบกลับหาย
+        repeat(OTA_CHALLENGE_ATTEMPTS) {
+            otaRequest(replies, frame, OTA_CHALLENGE_TIMEOUT_MS)?.let(LedProtocol::parseChallenge)?.let { return it }
+        }
+        return null
+    }
+
+    /** Waits until someone holds the BOOT button. Returns null once this phone is approved. */
+    private suspend fun requestApproval(
+        replies: Channel<ByteArray>, key: ByteArray, onStep: (OtaStep) -> Unit
+    ): OtaResult? {
+        val first = otaRequest(replies, LedProtocol.otaEnroll(key), OTA_START_TIMEOUT_MS)
+        if (first?.let(LedProtocol::otaValue) != OtaAuth.ENROLL_PRESS_BUTTON) {
+            return if (isConnected) OtaResult.REFUSED else OtaResult.NOT_CONNECTED
+        }
+        onStep(OtaStep.WAITING_FOR_BUTTON)
+        val decision = awaitReply(replies, LedProtocol.FUNC_OTA_ENROLL, OTA_APPROVAL_TIMEOUT_MS)
+        return when {
+            decision?.let(LedProtocol::otaValue) == OtaAuth.ENROLL_APPROVED -> null
+            !isConnected -> OtaResult.NOT_CONNECTED
+            else -> {
+                // Withdraw the request, in case only the answer was lost.
+                writeFrame(LedProtocol.otaAbort(), BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                OtaResult.NOT_APPROVED
+            }
+        }
+    }
+
+    /** Runs a slow Keystore operation off the main thread. Null if the phone's Keystore fails. */
+    private suspend fun <T : Any> keyOperation(block: () -> T): T? = withContext(Dispatchers.Default) {
+        try {
+            block()
+        } catch (e: GeneralSecurityException) {
+            Log.e(TAG, "OTA key failed", e)
+            null
+        } catch (e: RuntimeException) { // ProviderException and friends, depending on the phone
+            Log.e(TAG, "OTA key failed", e)
+            null
+        }
+    }
+
+    private suspend fun sendFirmware(
+        replies: Channel<ByteArray>, firmware: ByteArray, onStep: (OtaStep) -> Unit, onProgress: (Int, Int) -> Unit
+    ): OtaResult {
         val chunkSize = 236
-        if (!otaRequest(LedProtocol.otaStart(firmware.size), LedProtocol.FUNC_OTA_START, 5000)) return false
 
         // OTA_DATA (Fire-and-forget)
         val totalChunks = (firmware.size + chunkSize - 1) / chunkSize
@@ -461,22 +563,29 @@ class BleManager(private val context: Context) {
             val chunk = firmware.copyOfRange(start, minOf(start + chunkSize, firmware.size))
             if (!writeFrame(LedProtocol.otaData(chunk), BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)) {
                 Log.e(TAG, "OTA chunk ${i + 1}/$totalChunks could not be sent")
-                return false
+                return OtaResult.TRANSFER_FAILED
             }
             onProgress(i + 1, totalChunks)
             delay(if ((i + 1) % 400 == 0) 100 else 30)
         }
 
+        onStep(OtaStep.VERIFYING)
         delay(1500)
-        return otaRequest(LedProtocol.otaEnd(), LedProtocol.FUNC_OTA_END, 3000)
+        val reply = otaRequest(replies, LedProtocol.otaEnd(), OTA_END_TIMEOUT_MS)
+        return if (reply?.let(LedProtocol::otaValue) == 1) OtaResult.SUCCESS else OtaResult.NOT_CONFIRMED
     }
 
-    private suspend fun otaRequest(frame: ByteArray, func: Int, timeoutMs: Long): Boolean {
-        val reply = CompletableDeferred<Int>()
-        otaAckDeferred = reply
-        if (!writeFrame(frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)) return false
-        val ack = withTimeoutOrNull(timeoutMs) { reply.await() }
-        if (ack != ((func shl 8) or 1)) Log.e(TAG, "OTA command 0x%02X failed, ack=$ack".format(func))
-        return ack == ((func shl 8) or 1)
+    /** Sends [frame] and returns the reply to it, or null if none came. */
+    private suspend fun otaRequest(replies: Channel<ByteArray>, frame: ByteArray, timeoutMs: Long): ByteArray? {
+        while (replies.tryReceive().isSuccess) { /* drop late replies to earlier requests */ }
+        if (!writeFrame(frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)) return null
+        return awaitReply(replies, LedProtocol.function(frame), timeoutMs)
     }
+
+    private suspend fun awaitReply(replies: Channel<ByteArray>, func: Int, timeoutMs: Long): ByteArray? =
+        withTimeoutOrNull(timeoutMs) {
+            // endSession() closes the channel, which ends this loop
+            for (reply in replies) if (LedProtocol.function(reply) == func) return@withTimeoutOrNull reply
+            null
+        }
 }
