@@ -1,6 +1,7 @@
 package cc.bzcom.ledstripcontroller
 
 import java.io.ByteArrayOutputStream
+import kotlin.math.roundToInt
 
 /** Wire protocol shared with the esp-rgb2 firmware. Pure Kotlin so it can be unit tested. */
 object LedProtocol {
@@ -15,6 +16,10 @@ object LedProtocol {
     const val FUNC_OTA_DATA = 0x81
     const val FUNC_OTA_END = 0x82
     const val FUNC_OTA_ABORT = 0x83
+
+    /** Status registers the app polls. Every firmware version has all of them; unused ones are 0. */
+    const val INPUT_POLL_COUNT = 8
+    const val INPUT_MODE_COUNT = 6
 
     const val REG_LED_COUNT = 18
     const val REG_CUSTOM_PIXELS = 32
@@ -57,6 +62,7 @@ object LedProtocol {
     fun otaStart(size: Int) = frame(FUNC_OTA_START, words(size ushr 16, size, 0))
     fun otaData(data: ByteArray) = frame(FUNC_OTA_DATA, data)
     fun otaEnd() = frame(FUNC_OTA_END, ByteArray(0))
+    fun otaAbort() = frame(FUNC_OTA_ABORT, ByteArray(0))
 
     /** Registers carried by a read response, or null if [frame] is not a well-formed one. */
     fun parseRegisters(frame: ByteArray): RegisterBlock? {
@@ -67,6 +73,13 @@ object LedProtocol {
         if (quantity == 0 || frame.size != 9 + quantity * 2) return null
         return RegisterBlock(func, word(frame, 3), IntArray(quantity) { word(frame, 7 + it * 2) })
     }
+
+    /** Two registers per LED: R in the low byte, then G (high) and B (low). Channels are 0..1. */
+    fun pixelRegisters(red: Float, green: Float, blue: Float): Pair<Int, Int> =
+        channel(red) to ((channel(green) shl 8) or channel(blue))
+
+    // Rounded: cutting off the fraction would darken some values by one on every read and send.
+    private fun channel(value: Float) = (value * 255f).roundToInt().coerceIn(0, 255)
 
     fun word(data: ByteArray, index: Int): Int =
         ((data[index].toInt() and 0xFF) shl 8) or (data[index + 1].toInt() and 0xFF)

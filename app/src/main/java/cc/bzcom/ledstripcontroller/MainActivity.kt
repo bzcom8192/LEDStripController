@@ -9,7 +9,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -53,25 +52,10 @@ import kotlin.time.DurationUnit
 import kotlin.time.toDuration
 import android.net.Uri
 import android.provider.OpenableColumns
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.material.icons.filled.Build
-
-val MODE_NAMES = listOf(
-    "รุ้งวน (Rainbow)",
-    "ดาวหาง (Comet)",
-    "คลื่น (Waves)",
-    "ปัดสี (Color Wipe)",
-    "กวาดเร็ว (Fast Sweep)",
-    "ดาวหางคู่ (Dual Comet)",
-    "ฝนดาวตก (Meteor)",
-    "พัลส์ (Pulse)",
-    "เรดาร์ (Radar)",
-    "สเปกตรัม (Spectrum)",
-    "ผสมคลื่น (Mix Waves)",
-    "สีคงที่ 1 (Static 1)",
-    "สีคงที่ 2 (Static 2)",
-    "กำหนดสีเอง (Custom)"
-)
 
 class MainActivity : ComponentActivity() {
     private lateinit var bleManager: BleManager
@@ -121,7 +105,9 @@ fun MainScreen(bleManager: BleManager) {
     var colorG by remember { mutableFloatStateOf(0f) }
     var colorB by remember { mutableFloatStateOf(0f) }
 
-    var responseText by remember { mutableStateOf("ตอบสนอง: -") }
+    var lastResponse by remember { mutableStateOf<ByteArray?>(null) }
+    // จำนวนโหมดที่เฟิร์มแวร์มี (null = ยังไม่ทราบ)
+    var deviceModeCount by remember { mutableStateOf<Int?>(null) }
     var activeMode by remember { mutableIntStateOf(0) }
     var audioLevel by remember { mutableIntStateOf(0) }
     var uptime by remember { mutableLongStateOf(0) }
@@ -208,23 +194,25 @@ fun MainScreen(bleManager: BleManager) {
                 activeMode = 0
                 audioLevel = 0
                 ledCount = null
+                deviceModeCount = null
             }
         }
         bleManager.onCharacteristicReceived = { data ->
-            responseText = "ตอบสนอง: ${data.joinToString(" ") { "%02X".format(it) }}"
+            lastResponse = data // แปลงเป็นข้อความเฉพาะตอนที่แท็บสถานะแสดงอยู่
         }
         bleManager.onInputRegisterReceived = { registers ->
             if (registers.size >= 6) {
                 audioLevel = registers[4]
                 uptime = (registers[2].toLong() shl 16) or registers[1].toLong()
                 activeMode = registers[0]
+                deviceModeCount = LedMode.countFrom(registers)
             }
         }
         // 🔥 รับค่า Holding Register (Config) ตอนเชื่อมต่อ
         bleManager.onHoldingRegisterReceived = { startAddr, registers ->
             if (startAddr == 0 && registers.size >= 18) {
                 // 1. อัปเดตค่าพื้นฐาน (Register 0-17)
-                selectedModeIndex = registers[1].coerceIn(0, MODE_NAMES.size - 1)
+                selectedModeIndex = registers[1].coerceIn(LedMode.NAMES.indices)
                 speed = registers[2].toFloat()
                 brightness = registers[6].toFloat()
                 audioGain = registers[10].toFloat()
@@ -233,11 +221,11 @@ fun MainScreen(bleManager: BleManager) {
                 audioBrightMax = registers[17].toFloat() // 🔥 อ่าน Max Brightness %
                 isAudioEnabled = (registers[0] and 0x02) != 0
 
-                if (selectedModeIndex == 12) {
+                if (selectedModeIndex == LedMode.STATIC2) {
                     colorR = (registers[7] and 0xFF).toFloat()
                     colorG = ((registers[8] shr 8) and 0xFF).toFloat()
                     colorB = (registers[8] and 0xFF).toFloat()
-                } else if (selectedModeIndex != 13) { // ไม่ทับสีถ้าเป็นโหมด Custom
+                } else if (selectedModeIndex != LedMode.CUSTOM_PIXELS) { // ไม่ทับสีถ้าเป็นโหมด Custom
                     colorR = (registers[4] and 0xFF).toFloat()
                     colorG = ((registers[5] shr 8) and 0xFF).toFloat()
                     colorB = (registers[5] and 0xFF).toFloat()
@@ -273,7 +261,7 @@ fun MainScreen(bleManager: BleManager) {
             bleManager.queueReadHoldReg(0, 18)
             loadLedCount()
             while (true) {
-                if (!bleManager.isOtaRunning) bleManager.queueReadInputReg(0, 6)
+                bleManager.pollStatus()
                 delay(250.toDuration(DurationUnit.MILLISECONDS))
             }
         }
@@ -289,7 +277,7 @@ fun MainScreen(bleManager: BleManager) {
 
     // 🔥 อ่านค่า Custom Pixel จาก ESP32 เมื่อโหมดเป็น Custom (13) และเชื่อมต่ออยู่
     LaunchedEffect(selectedModeIndex, isConnected, ledCount) {
-        if (isConnected && selectedModeIndex == 13) {
+        if (isConnected && selectedModeIndex == LedMode.CUSTOM_PIXELS) {
             val totalPixels = ledCount ?: LedCount.LEGACY
             val chunkPixels = 20
 
@@ -323,12 +311,19 @@ fun MainScreen(bleManager: BleManager) {
 
     fun startOta() {
         val uri = otaUri ?: return
-        scope.launch(Dispatchers.IO) {
-            isOtaRunning = true
-            otaProgress = 0f
-            otaStatus = "กำลังอ่านไฟล์..."
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            if (bytes == null) {
+        if (isOtaRunning) return
+        isOtaRunning = true
+        otaProgress = 0f
+        otaStatus = "กำลังอ่านไฟล์..."
+        scope.launch {
+            val bytes = try {
+                withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) { // ไฟล์ถูกลบ หรือไม่มีสิทธิ์อ่านแล้ว
+                null
+            }
+            if (bytes == null || bytes.isEmpty()) {
                 otaStatus = "❌ ไม่สามารถอ่านไฟล์ได้"
                 isOtaRunning = false
                 return@launch
@@ -405,7 +400,7 @@ fun MainScreen(bleManager: BleManager) {
                     deviceName,
                     ledCount, isLedCountBusy, isOtaRunning,
                     { applyLedCount(it) }, { scope.launch { loadLedCount() } },
-                    selectedModeIndex, { selectedModeIndex = it },
+                    selectedModeIndex, { selectedModeIndex = it }, deviceModeCount,
                     brightness, { brightness = it },
                     speed, { speed = it },
                     isAudioEnabled, { isAudioEnabled = it },
@@ -422,7 +417,7 @@ fun MainScreen(bleManager: BleManager) {
                     pixelColors, selectedPixelIndex, isEraserActive,
                     { selectedPixelIndex = it }, { isEraserActive = !isEraserActive }
                 )
-                2 -> StatusTabContent(audioLevel, uptime, activeMode, responseText)
+                2 -> StatusTabContent(audioLevel, uptime, activeMode, lastResponse)
                 3 -> OtaTabContent(
                     isConnected = isConnected,
                     isOtaRunning = isOtaRunning,
@@ -450,7 +445,7 @@ fun ControlTabContent(
     deviceName: String,
     ledCount: Int?, isLedCountBusy: Boolean, isOtaRunning: Boolean,
     onApplyLedCount: (Int) -> Unit, onReloadLedCount: () -> Unit,
-    selectedModeIndex: Int, onSelectedModeChange: (Int) -> Unit,
+    selectedModeIndex: Int, onSelectedModeChange: (Int) -> Unit, deviceModeCount: Int?,
     brightness: Float, onBrightnessChange: (Float) -> Unit,
     speed: Float, onSpeedChange: (Float) -> Unit,
     isAudioEnabled: Boolean, onAudioEnabledChange: (Boolean) -> Unit,
@@ -529,7 +524,7 @@ fun ControlTabContent(
                 var expanded by remember { mutableStateOf(false) }
                 ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = !expanded }) {
                     OutlinedTextField(
-                        value = MODE_NAMES[selectedModeIndex], onValueChange = {}, readOnly = true, label = { Text("เลือกโหมด") },
+                        value = LedMode.name(selectedModeIndex), onValueChange = {}, readOnly = true, label = { Text("เลือกโหมด") },
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -539,13 +534,26 @@ fun ControlTabContent(
                             )
                     )
                     ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                        MODE_NAMES.forEachIndexed { index, mode ->
+                        LedMode.NAMES.forEachIndexed { index, mode ->
                             DropdownMenuItem(text = { Text(mode) }, onClick = { onSelectedModeChange(index); expanded = false })
                         }
                     }
                 }
                 Spacer(modifier = Modifier.height(8.dp))
-                Button(onClick = { if (isConnected) bleManager.queueWriteSingleReg(1, selectedModeIndex) }, modifier = Modifier.fillMaxWidth()) {
+                val isSupported = LedMode.isSupported(selectedModeIndex, deviceModeCount ?: LedMode.LEGACY_COUNT)
+                if (isConnected && deviceModeCount != null && !isSupported) {
+                    Text(
+                        "เฟิร์มแวร์ในอุปกรณ์ยังไม่มีโหมดนี้ กรุณาอัปเดตที่แท็บ OTA ก่อน",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+                Button(
+                    onClick = { if (isConnected) bleManager.queueWriteSingleReg(1, selectedModeIndex) },
+                    enabled = !isConnected || isSupported,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Text("ใช้โหมด")
                 }
             }
@@ -751,11 +759,11 @@ fun ColorTabContent(
                     Slider(value = colorB, onValueChange = onColorBChange, valueRange = 0f..255f, steps = 254, modifier = Modifier.weight(1f))
                 }
                 Button(onClick = {
-                    if (isConnected && (selectedModeIndex == 11 || selectedModeIndex == 12)) {
+                    if (isConnected && (selectedModeIndex == LedMode.STATIC1 || selectedModeIndex == LedMode.STATIC2)) {
                         scope.launch {
                             val colorHigh = colorR.toInt()
                             val colorLow = (colorG.toInt() shl 8) or colorB.toInt()
-                            val regOffset = if (selectedModeIndex == 12) 7 else 4
+                            val regOffset = if (selectedModeIndex == LedMode.STATIC2) 7 else 4
 
                             // ใช้ queue และลบ delay ทิ้งได้เลย เพราะ Queue Worker จะเว้นระยะ 100ms ให้เอง!
                             bleManager.queueWriteSingleReg(1, selectedModeIndex)
@@ -778,7 +786,7 @@ fun ColorTabContent(
                 Text("กำหนดสีเอง (Custom Pixel)", style = MaterialTheme.typography.titleMedium)
                 Spacer(modifier = Modifier.height(8.dp))
                 Button(
-                    onClick = { if (isConnected) bleManager.queueWriteSingleReg(1, 13) },
+                    onClick = { if (isConnected) bleManager.queueWriteSingleReg(1, LedMode.CUSTOM_PIXELS) },
                     modifier = Modifier.fillMaxWidth(), enabled = isConnected
                 ) {
                     Text("ใช้งานโหมด Custom Pixel")
@@ -844,9 +852,9 @@ fun ColorTabContent(
                 Button(
                     onClick = {
                         if (isConnected) {
-                            bleManager.sendCustomPixels(0, pixelColors)
-                            Toast.makeText(context, "ส่งค่าสีทั้งหมดแล้ว!", Toast.LENGTH_SHORT).show()
-                            Log.d("BleManager", "pixelColors $pixelColors")
+                            val queued = bleManager.sendCustomPixels(0, pixelColors)
+                            val message = if (queued) "ส่งค่าสีทั้งหมดแล้ว!" else "ส่งไม่ครบ กรุณาลองใหม่"
+                            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                         }
                     },
                     modifier = Modifier.fillMaxWidth(), enabled = isConnected
@@ -859,7 +867,7 @@ fun ColorTabContent(
 }
 
 @Composable
-fun StatusTabContent(audioLevel: Int, uptime: Long, activeMode: Int, responseText: String) {
+fun StatusTabContent(audioLevel: Int, uptime: Long, activeMode: Int, lastResponse: ByteArray?) {
     Column(modifier = Modifier
         .fillMaxSize()
         .verticalScroll(rememberScrollState())
@@ -875,8 +883,7 @@ fun StatusTabContent(audioLevel: Int, uptime: Long, activeMode: Int, responseTex
                 Row(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("โหมดปัจจุบัน", style = MaterialTheme.typography.bodySmall)
-                        val modeName = if (activeMode < MODE_NAMES.size) MODE_NAMES[activeMode] else "Unknown ($activeMode)"
-                        Text(modeName, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+                        Text(LedMode.name(activeMode), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text("เวลาทำงาน", style = MaterialTheme.typography.bodySmall)
@@ -889,7 +896,8 @@ fun StatusTabContent(audioLevel: Int, uptime: Long, activeMode: Int, responseTex
             Column(modifier = Modifier.padding(16.dp)) {
                 Text("บันทึกการตอบสนอง", style = MaterialTheme.typography.titleMedium)
                 Spacer(modifier = Modifier.height(8.dp))
-                Text(responseText, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, modifier = Modifier.fillMaxWidth())
+                val responseText = lastResponse?.joinToString(" ") { "%02X".format(it) } ?: "-"
+                Text("ตอบสนอง: $responseText", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, modifier = Modifier.fillMaxWidth())
             }
         }
     }

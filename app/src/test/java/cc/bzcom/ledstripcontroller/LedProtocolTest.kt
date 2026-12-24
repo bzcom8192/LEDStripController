@@ -109,4 +109,25 @@ class LedProtocolTest {
         assertEquals(144, LedCount.parse("144"))
         listOf("", "0", "301", "-5", "12a", "99999999999").forEach { assertNull(LedCount.parse(it)) }
     }
+
+    @Test
+    fun christmasMode_isWrittenToRegister1() {
+        assertArrayEquals(bytes(8, 1, 0x06, 0, 1, 0, 14), LedProtocol.writeSingle(1, 14).copyOf(7))
+    }
+
+    @Test
+    fun otaAbort_hasNoBody() {
+        val frame = LedProtocol.otaAbort()
+        assertArrayEquals(bytes(4, 1, 0x83), frame.copyOf(3))
+        assertEquals(5, frame.size)
+    }
+
+    @Test
+    fun pixelColours_surviveReadingAndSendingUnchanged() {
+        for (v in 0..255) {
+            val (high, low) = LedProtocol.pixelRegisters(v / 255f, (255 - v) / 255f, v / 255f)
+            assertEquals(v, high)
+            assertEquals(((255 - v) shl 8) or v, low)
+        }
+    }
 }

@@ -59,6 +59,7 @@ class BleManager(private val context: Context) {
         private const val WRITE_ATTEMPTS = 20
         private const val WRITE_RETRY_MS = 20L
         private const val MAX_REJECTED_WRITES = 5
+        private const val COMMAND_GAP_MS = 10L
     }
 
     private val bluetoothManager =
@@ -91,6 +92,9 @@ class BleManager(private val context: Context) {
     private var otaAckDeferred: CompletableDeferred<Int>? = null
     private var ledCountDeferred: CompletableDeferred<Int?>? = null
     private var rejectedWrites = 0
+    private var otaRejected = false
+    private val statusPoll = LedProtocol.readInput(0, LedProtocol.INPUT_POLL_COUNT)
+    private var statusPollQueued = false
 
     // Queue กลาง: ส่งทีละเฟรม และรอ callback ก่อนส่งเฟรมถัดไป
     private val commandChannel = Channel<ByteArray>(capacity = 64)
@@ -219,6 +223,7 @@ class BleManager(private val context: Context) {
 
         rxFrames.reset()
         while (commandChannel.tryReceive().isSuccess) { /* drop commands meant for the old link */ }
+        statusPollQueued = false
         writeDeferred?.complete(false)
         otaAckDeferred?.complete(-1)
         ledCountDeferred?.complete(null)
@@ -320,7 +325,12 @@ class BleManager(private val context: Context) {
     private fun handleFrame(frame: ByteArray) {
         val func = frame[2].toInt() and 0xFF
         if (func in LedProtocol.FUNC_OTA_START..LedProtocol.FUNC_OTA_ABORT) {
-            if (frame.size >= 7) otaAckDeferred?.complete((func shl 8) or LedProtocol.word(frame, 5))
+            if (frame.size >= 7) {
+                val result = LedProtocol.word(frame, 5)
+                // The device only answers a data chunk when writing it to flash failed.
+                if (func == LedProtocol.FUNC_OTA_DATA && result == 0) otaRejected = true
+                otaAckDeferred?.complete((func shl 8) or result)
+            }
         } else {
             LedProtocol.parseRegisters(frame)?.let { block ->
                 if (block.func == LedProtocol.FUNC_READ_INPUT) {
@@ -370,6 +380,7 @@ class BleManager(private val context: Context) {
     // --- Command queue ---
     private suspend fun processCommandQueue() {
         for (frame in commandChannel) {
+            if (frame === statusPoll) statusPollQueued = false
             val target = session
             if (!isConnected || target == null || isOtaRunning) continue
 
@@ -386,8 +397,9 @@ class BleManager(private val context: Context) {
                 endSession(target, DisconnectReason.LINK_LOST)
                 continue
             }
-            // เว้นให้ ESP32 ประกอบ Fragment และตอบกลับก่อนคำสั่งถัดไป
-            delay(50)
+            // The device handles a frame before it acknowledges the write, so its reply is already
+            // on the way. The gap only leaves room for a reply that needs several notifications.
+            delay(COMMAND_GAP_MS)
         }
     }
 
@@ -402,17 +414,21 @@ class BleManager(private val context: Context) {
 
     fun queueReadHoldReg(startAddr: Int, quantity: Int) = enqueue(LedProtocol.readHold(startAddr, quantity))
 
-    fun queueReadInputReg(startAddr: Int, quantity: Int) = enqueue(LedProtocol.readInput(startAddr, quantity))
+    /** Asks for the status registers. At most one request waits, so a slow link keeps room for commands. */
+    fun pollStatus() {
+        if (!statusPollQueued && !isOtaRunning) statusPollQueued = enqueue(statusPoll)
+    }
 
-    fun sendCustomPixels(startLed: Int, colors: List<Color>) {
+    /** False if not everything could be queued. */
+    fun sendCustomPixels(startLed: Int, colors: List<Color>): Boolean {
         val chunkSize = 40 // ส่งทีละ 40 ดวง
-        colors.chunked(chunkSize).forEachIndexed { chunkIndex, chunk ->
+        return colors.chunked(chunkSize).withIndex().all { (chunkIndex, chunk) ->
             // Reg คู่เก็บ R, Reg คี่เก็บ G(บน) B(ล่าง)
             val registers = IntArray(chunk.size * 2)
             chunk.forEachIndexed { j, color ->
-                registers[j * 2] = (color.red * 255).toInt() and 0xFF
-                registers[j * 2 + 1] =
-                    ((color.green * 255).toInt() shl 8) or ((color.blue * 255).toInt() and 0xFF)
+                val (high, low) = LedProtocol.pixelRegisters(color.red, color.green, color.blue)
+                registers[j * 2] = high
+                registers[j * 2 + 1] = low
             }
             val firstLed = startLed + chunkIndex * chunkSize
             queueWriteMultiReg(LedProtocol.REG_CUSTOM_PIXELS + firstLed * 2, registers)
@@ -442,9 +458,20 @@ class BleManager(private val context: Context) {
         withContext(Dispatchers.Main.immediate) {
             if (!isConnected || isOtaRunning) return@withContext false
             isOtaRunning = true
+            otaRejected = false
+            var success = false
             try {
-                sendFirmware(firmware, onProgress)
+                success = sendFirmware(firmware, onProgress)
+                success
             } finally {
+                // Otherwise the strip stays dark, waiting for the rest. Ignored if the link is gone.
+                if (!success) session?.let { current ->
+                    val gatt = current.gatt
+                    val characteristic = current.writeCharacteristic
+                    if (isConnected && gatt != null && characteristic != null) {
+                        tryWrite(gatt, characteristic, LedProtocol.otaAbort(), BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                    }
+                }
                 isOtaRunning = false
                 otaAckDeferred = null
             }
@@ -461,6 +488,10 @@ class BleManager(private val context: Context) {
             val chunk = firmware.copyOfRange(start, minOf(start + chunkSize, firmware.size))
             if (!writeFrame(LedProtocol.otaData(chunk), BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)) {
                 Log.e(TAG, "OTA chunk ${i + 1}/$totalChunks could not be sent")
+                return false
+            }
+            if (otaRejected) {
+                Log.e(TAG, "Device rejected the firmware at chunk ${i + 1}/$totalChunks")
                 return false
             }
             onProgress(i + 1, totalChunks)
